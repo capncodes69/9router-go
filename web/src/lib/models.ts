@@ -6130,7 +6130,11 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     },
     {
       "id": "qmodel_latest",
-      "name": "Qwen3.7-Max"
+      "name": "Qwen4-Max"
+    },
+    {
+      "id": "jmodel",
+      "name": "Step-5"
     },
     {
       "id": "qmodel",
@@ -6204,7 +6208,11 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     },
     {
       "id": "qmodel_latest",
-      "name": "Qwen3.7-Max"
+      "name": "Qwen4-Max"
+    },
+    {
+      "id": "jmodel",
+      "name": "Step-5"
     },
     {
       "id": "qmodel",
@@ -6278,7 +6286,11 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     },
     {
       "id": "qmodel_latest",
-      "name": "Qwen3.7-Max"
+      "name": "Qwen4-Max"
+    },
+    {
+      "id": "jmodel",
+      "name": "Step-5"
     },
     {
       "id": "qmodel",
