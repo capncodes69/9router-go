@@ -126,6 +126,11 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Model-based spend budget (#2718): the resolved model's ceiling refuses
+	// here, after model resolution and before any dispatch.
+	if h.enforceModelBudget(w, r, r.Context(), modelInfo, modelName) {
+		return
+	}
 
 	translateResponse := true
 	var workingBody map[string]any
@@ -199,6 +204,9 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		sessionID = claudeSessionIDFromBody(body)
 	}
 	ctx := handlerutil.WithSessionID(r.Context(), sessionID)
+	// #2712: the run tag rides the same context the session id does, so the
+	// usage bundle below persists it with the request's row.
+	ctx = handlerutil.WithRunTag(ctx, r.Header.Get(handlerutil.RunTagHeader))
 	// No header or metadata session: a conversation-bound target (free-pi)
 	// still needs its opening account pinned, so the body's own stable
 	// conversation identity takes the session slot. See withConversationSession.
@@ -254,6 +262,11 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	if h.enforceTagBudget(w, r, ctx) {
 		return
 	}
+	// Per-session budget and iteration caps (#2721): the same ceilings on the
+	// Messages lane, whose runaway loops are Claude Code agent sessions.
+	if h.enforceSessionCaps(w, r, ctx) {
+		return
+	}
 	// Body-size input estimate for streams whose upstream ignores
 	// include_usage: the translator falls back to it in the terminal usage
 	// block so the client's meter still moves. Inline base64 media makes the
@@ -276,6 +289,16 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		if trimmed != nil {
 			workingBody = trimmed
 		}
+	}
+
+	// In-flight budget reservation (#2720): same hold the Chat Completions
+	// lane takes, against the working body the trim already shaped.
+	releaseBudgetHold, stop := h.reserveBudget(ctx, w, workingBody, modelInfo, modelName)
+	if stop {
+		return
+	}
+	if releaseBudgetHold != nil {
+		defer releaseBudgetHold()
 	}
 
 	requiredCaps := DetectRequiredCapabilities(body)

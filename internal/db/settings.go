@@ -208,7 +208,13 @@ type SettingsData struct {
 	// keys, and a tag whose measured spend has reached its ceiling refuses
 	// the request with the key budget's 402. Nil means no tag budget is
 	// configured, which is the default and leaves every request untouched.
-	TagBudgets              map[string]TagBudgetConfig `json:"tagBudgets,omitempty"`
+	TagBudgets map[string]TagBudgetConfig `json:"tagBudgets,omitempty"`
+	// ModelBudgets caps spend per model (issue #2718), the same shape the tag
+	// budget's entry carries: one USD-micros ceiling over one budgetPeriod
+	// window per entry, whose key names a model exactly or as a glob. Nil
+	// means no model budget is configured, which is the default and leaves
+	// every request untouched.
+	ModelBudgets            map[string]TagBudgetConfig `json:"modelBudgets,omitempty"`
 	CavemanEnabled          bool                       `json:"cavemanEnabled"`
 	CavemanMode             string                     `json:"cavemanMode,omitempty"`
 	CavemanLevel            string                     `json:"cavemanLevel"`
@@ -364,6 +370,26 @@ type SettingsData struct {
 	WebhookUrl     string              `json:"webhookUrl,omitempty"`
 	WebhookSecret  string              `json:"webhookSecret,omitempty"`
 	WebhookEvents  WebhookEventsConfig `json:"webhookEvents,omitempty"`
+	// StreamRecoveryEnabled opts into the transparent holdback retry of
+	// truncated upstream streams (issue #2713): the opening SSE window is
+	// held briefly, so an upstream truncation that happens before any byte
+	// reaches the client is retried invisibly. Off by default — holding the
+	// opening window costs time-to-first-token on every streaming request.
+	// STREAM_RECOVERY_ENABLED wins over this field in either direction.
+	StreamRecoveryEnabled bool `json:"streamRecoveryEnabled,omitempty"`
+	// BudgetReservationDisabled turns the in-flight reservation hold off
+	// (issue #2720, the analog of LiteLLM's disable_budget_reservation).
+	// Default on: the hold is what keeps concurrent requests from jointly
+	// overshooting a budget ceiling between two ledger reads. The flag is
+	// read fresh per request, so flipping it takes effect without a restart.
+	BudgetReservationDisabled bool `json:"budgetReservationDisabled,omitempty"`
+	// StreamLengthContinuationEnabled opts into the bounded continuation
+	// after a genuine upstream finish_reason "length" (issue #2713): the
+	// terminal frames are held back and ONE extra request goes to the same
+	// connection, prefilled with the delivered text, under token, deadline
+	// and held-byte caps. A limit the client set itself is never extended.
+	// STREAM_LENGTH_CONTINUATION_ENABLED wins over this field.
+	StreamLengthContinuationEnabled bool `json:"streamLengthContinuationEnabled,omitempty"`
 	// White-label branding (Settings > White-label branding card). Empty means
 	// the project default: the sidebar and login screen fall back to the
 	// built-in name and favicon. LoginLogo and TrayIcon stay separate from
@@ -398,6 +424,16 @@ type SettingsData struct {
 	// request path is byte-identical to the pre-hook behaviour.
 	PreCallHooks  []HookConfig `json:"preCallHooks,omitempty"`
 	PostCallHooks []HookConfig `json:"postCallHooks,omitempty"`
+	// DefaultKeyBudgetMicros and DefaultKeyBudgetPeriod are the copy-on-create
+	// budget pair (issue #2724, LiteLLM's default_key_generate_params): a key
+	// whose create request sets no budget is stored with this ceiling, while an
+	// explicit create-request budget — including an explicit 0, "no budget" —
+	// always wins. Editing the pair later never touches existing keys. Period
+	// uses the same daily|weekly|monthly|total vocabulary the apiKeys
+	// budgetPeriod column does; zero micros means no default, which is the
+	// default state and fully backward compatible.
+	DefaultKeyBudgetMicros int64  `json:"defaultKeyBudgetMicros,omitempty"`
+	DefaultKeyBudgetPeriod string `json:"defaultKeyBudgetPeriod,omitempty"`
 }
 
 // ProviderThinking is one provider's operator reasoning override, mirroring
@@ -452,12 +488,20 @@ func DefaultSettings() *SettingsData {
 		SemanticCacheEnabled:    false,
 		SemanticCacheTTL:        1440,
 		SemanticCacheMaxEntries: 1000,
-		CompactEnabled:          false,
-		PromptCacheEnabled:      false,
-		PromptTemplatesEnabled:  false,
-		AutoUpdate:              false,
-		AutoBackupEnabled:       true,
-		AutoBackupKeep:          7,
+		// Stream recovery rides opt-in flags (issue #2713): the holdback
+		// costs TTFT, so both default off.
+		StreamRecoveryEnabled:           false,
+		StreamLengthContinuationEnabled: false,
+		// The reservation hold defaults on (issue #2720): it costs one map
+		// entry per in-flight request and closes the window two concurrent
+		// requests otherwise both slip through.
+		BudgetReservationDisabled: false,
+		CompactEnabled:            false,
+		PromptCacheEnabled:        false,
+		PromptTemplatesEnabled:    false,
+		AutoUpdate:                false,
+		AutoBackupEnabled:         true,
+		AutoBackupKeep:            7,
 		CapacityAdapter: map[string]CapacityAdapterEntry{
 			"vision":     {Enabled: true, RoundRobin: false, Models: []string{}},
 			"pdf":        {Enabled: false, RoundRobin: false, Models: []string{}},
@@ -512,6 +556,7 @@ func cloneSettings(s *SettingsData) *SettingsData {
 	out.RTKCategories = cloneBoolMap(s.RTKCategories)
 	out.RTKFilters = cloneBoolMap(s.RTKFilters)
 	out.TagBudgets = cloneTagBudgets(s.TagBudgets)
+	out.ModelBudgets = cloneTagBudgets(s.ModelBudgets)
 	out.ComboStrategies = cloneComboStrategies(s.ComboStrategies)
 	out.ProviderStrategies = cloneProviderStrategies(s.ProviderStrategies)
 	out.CapacityAdapter = cloneCapacityAdapters(s.CapacityAdapter)

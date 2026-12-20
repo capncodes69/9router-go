@@ -122,6 +122,11 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Model-based spend budget (#2718): the resolved model's ceiling refuses
+	// here, after model resolution and before any dispatch.
+	if h.enforceModelBudget(w, r, r.Context(), modelInfo, modelName) {
+		return
+	}
 
 	ctx, convErr := h.newResponsesContext(r, modelName, modelInfo, &body)
 	if convErr != nil {
@@ -195,6 +200,16 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// In-flight budget reservation (#2720): same hold the Chat Completions
+	// lane takes, against the working body the trim already shaped.
+	releaseBudgetHold, stop := h.reserveBudget(ctx, w, workingBody, modelInfo, modelName)
+	if stop {
+		return
+	}
+	if releaseBudgetHold != nil {
+		defer releaseBudgetHold()
+	}
+
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
@@ -254,6 +269,9 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 // translation when the source format already equals the target format.
 func (h *ChatHandler) newResponsesContext(r *http.Request, requestedModel string, modelInfo *ModelInfo, body *[]byte) (context.Context, error) {
 	ctx := handlerutil.WithSessionID(r.Context(), handlerutil.ExtractSessionID(r))
+	// #2712: the run tag rides the same context the session id does, so the
+	// usage bundle below persists it with the request's row.
+	ctx = handlerutil.WithRunTag(ctx, r.Header.Get(handlerutil.RunTagHeader))
 	ctx = executor.WithCodexLiteHeader(ctx, r.Header.Get(executor.CodexResponsesLiteHeader))
 	ctx = handlerutil.WithClientAnthropicVersion(ctx, r.Header.Get("anthropic-version"))
 	// Provider-scope limit state, installed where the request's context is built

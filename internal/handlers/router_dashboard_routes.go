@@ -101,6 +101,15 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// AutoClaw credits. A static segment registered before the {connectionId}
 	// route for the same reason as api-keys above.
 	r.Get("/api/usage/autoclaw-credits", dashH.HandleGetAutoClawCredits)
+	// Per-run cost rows (#2712): the exact per-call cost rows a client run
+	// tag spent. A static segment registered before the {connectionId} route
+	// for the same reason as api-keys above.
+	r.Get("/api/usage/by-run", dashH.HandleUsageByRun)
+	// Spam ranking (issue #2661): windowed per-IP ranking, the recent
+	// per-request capture log, and the blocklist in one read. Static path,
+	// registered before the parameterized /api/usage/{connectionId} routes
+	// below so chi can never read "spam-ranking" as a connection id.
+	r.Get("/api/spam-ranking", dashH.HandleGetSpamRanking)
 	r.Get("/api/usage/{connectionId}", dashH.HandleGetConnectionUsage)
 
 	r.Get("/api/usage/{connectionId}/reset-credits", dashH.HandleListCodexResetCredits)
@@ -158,6 +167,14 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Get("/api/security/lockouts", dashH.HandleListLoginLockouts)
 	r.Post("/api/security/lockouts", dashH.HandleUnlockLoginLockout)
 
+	// Trust inbox (issue #2664): the durable notification list the dashboard
+	// bell reads. Registered here and in dashboard.RegisterRoutes (a
+	// tests-only table); a route added there alone 404s on a production boot.
+	// Static segment before any parameterised sibling, same rule as the
+	// usage routes above.
+	r.Get("/api/notifications", dashH.HandleGetNotifications)
+	r.Post("/api/notifications", dashH.HandleNotificationActions)
+
 	// Compression Analytics
 	r.Get("/api/analytics/compression", dashH.HandleGetCompressionAnalytics)
 
@@ -166,6 +183,23 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// group, under RequireDashboardAuth) as well as in dashboard.RegisterRoutes
 	// (a tests-only table); a route added there alone 404s on a production boot.
 	r.Get("/api/jobs", dashH.HandleGetJobs)
+
+	// Model intelligence (issue #2678): sync status/trigger/clear and the
+	// operator override CRUD. Registered here (the real server's dashboard
+	// group, under RequireDashboardAuth) as well as in
+	// dashboard.RegisterRoutes (a tests-only table); a route added there
+	// alone 404s on a production boot.
+	r.Get("/api/intelligence/sync", dashH.HandleGetIntelligenceSync)
+	r.Post("/api/intelligence/sync", dashH.HandlePostIntelligenceSync)
+	r.Delete("/api/intelligence/sync", dashH.HandleDeleteIntelligenceSync)
+	r.Get("/api/intelligence/overrides", dashH.HandleListIntelligenceOverrides)
+	r.Post("/api/intelligence/overrides", dashH.HandleSetIntelligenceOverride)
+	r.Delete("/api/intelligence/overrides", dashH.HandleDeleteIntelligenceOverride)
+
+	// Agent-session usage aggregation (issue #2710): the per-session usage
+	// listing. Registered here (the real server's dashboard group, under
+	// RequireDashboardAuth) as well as in dashboard.RegisterRoutes.
+	r.Get("/api/agent-sessions", dashH.HandleGetAgentSessions)
 
 	// Connection assessment engine (issue #2683): POST runs one
 	// probe/categorize/self-heal sweep over a scope, GET reads the stored
@@ -369,6 +403,8 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Delete("/api/models/custom/{key}", dashH.HandleDeleteCustomModel)
 	r.Get("/api/models/disabled", dashH.HandleGetDisabledModels)
 	r.Get("/api/models/inventory", dashH.HandleGetModelInventory)
+	r.Get("/api/models/routable", dashH.HandleGetRoutableModels)
+	r.Get("/api/models/route-check", dashH.HandleCheckModelRoute)
 	// mediaH needs the chat handler every chat-lane probe is forwarded through,
 	// so it is built with chatH — not the nil-chat relay handler below, whose
 	// probes would panic instead of reaching the provider.

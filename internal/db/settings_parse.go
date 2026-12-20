@@ -25,6 +25,8 @@ func parseSettings(rawData string) (*SettingsData, bool) {
 	s := DefaultSettings()
 	applyRTKSettings(s, raw)
 	applyTagBudgetSettings(s, raw)
+	applyModelBudgetSettings(s, raw)
+	applyBudgetReservationSettings(s, raw)
 	applyPromptSettings(s, raw)
 	applyHeadroomSettings(s, raw)
 	applyCacheSettings(s, raw)
@@ -44,6 +46,8 @@ func parseSettings(rawData string) (*SettingsData, bool) {
 	applyAutoBackup(s, raw)
 	applyHooks(s, raw)
 	applyWebhookSettings(s, raw)
+	applyStreamRecoverySettings(s, raw)
+	applyDefaultKeyBudgetSettings(s, raw)
 	return s, true
 }
 
@@ -86,6 +90,36 @@ func readHookList(v any) []HookConfig {
 		return nil
 	}
 	return out
+}
+
+// applyStreamRecoverySettings reads the transparent stream-recovery switches
+// (issue #2713). Both are opt-in: the holdback costs TTFT, so a settings row
+// that never named them keeps them off.
+func applyStreamRecoverySettings(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["streamRecoveryEnabled"].(bool); ok {
+		s.StreamRecoveryEnabled = v
+	}
+	if v, ok := raw["streamLengthContinuationEnabled"].(bool); ok {
+		s.StreamLengthContinuationEnabled = v
+	}
+}
+
+// applyDefaultKeyBudgetSettings reads the copy-on-create budget pair
+// (issue #2724). The parse is the pair's only read path — the settings API
+// writes the raw JSON and a backup import can too — so the period vocabulary
+// is enforced here: a stored value outside daily|weekly|monthly|total reads as
+// absent, and the engine's monthly fallback never has to guess what a typo
+// meant.
+func applyDefaultKeyBudgetSettings(s *SettingsData, raw map[string]any) {
+	if n, ok := raw["defaultKeyBudgetMicros"].(float64); ok && n > 0 {
+		s.DefaultKeyBudgetMicros = int64(n)
+	}
+	if p, ok := raw["defaultKeyBudgetPeriod"].(string); ok {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if IsValidPlanPeriod(p) {
+			s.DefaultKeyBudgetPeriod = p
+		}
+	}
 }
 
 // applyWebhookSettings reads the outbound webhook notification block
@@ -393,6 +427,15 @@ func applyRTKSettings(s *SettingsData, raw map[string]any) {
 	}
 }
 
+// applyBudgetReservationSettings reads the in-flight reservation toggle
+// (issue #2720). Default on, so only a stored true disables it; the read is
+// per request, which is what makes an operator's flip take effect live.
+func applyBudgetReservationSettings(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["budgetReservationDisabled"].(bool); ok {
+		s.BudgetReservationDisabled = v
+	}
+}
+
 // applyTagBudgetSettings parses the per-tag spend ceilings (#2716). A tag
 // key is stored normalized (trimmed, lowercased) to match the ledger column's
 // members; an entry that arms no ceiling is dropped so a typo reads as absent
@@ -426,6 +469,43 @@ func applyTagBudgetSettings(s *SettingsData, raw map[string]any) {
 	}
 	if len(out) > 0 {
 		s.TagBudgets = out
+	}
+}
+
+// applyModelBudgetSettings parses the per-model spend ceilings (issue #2718).
+// An entry key names a model exactly or as a glob in the same spelling the
+// operator wrote — matching is case-insensitive at the gate, so the key is
+// only trimmed here. An entry that arms no ceiling is dropped so a typo reads
+// as absent rather than as a budget that never fires.
+func applyModelBudgetSettings(s *SettingsData, raw map[string]any) {
+	m, ok := raw["modelBudgets"].(map[string]any)
+	if !ok || len(m) == 0 {
+		return
+	}
+	out := make(map[string]TagBudgetConfig, len(m))
+	for k, v := range m {
+		model := strings.TrimSpace(k)
+		if model == "" {
+			continue
+		}
+		entry, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		cfg := TagBudgetConfig{}
+		if n, ok := entry["limitMicros"].(float64); ok && n > 0 {
+			cfg.LimitMicros = int64(n)
+		}
+		if p, ok := entry["period"].(string); ok {
+			cfg.Period = strings.ToLower(strings.TrimSpace(p))
+		}
+		if cfg.LimitMicros <= 0 {
+			continue
+		}
+		out[model] = cfg
+	}
+	if len(out) > 0 {
+		s.ModelBudgets = out
 	}
 }
 

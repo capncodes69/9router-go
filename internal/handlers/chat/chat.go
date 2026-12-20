@@ -115,6 +115,9 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		sessionID = claudeSessionIDFromBody(body)
 	}
 	ctx := handlerutil.WithSessionID(r.Context(), sessionID)
+	// #2712: the run tag rides the same context the session id does, so the
+	// usage bundle below persists it with the request's row.
+	ctx = handlerutil.WithRunTag(ctx, r.Header.Get(handlerutil.RunTagHeader))
 	// One settings read, one model resolution, one jailbreak lookup per
 	// request: every later helper that needs any of them takes it from these
 	// holders instead of querying SQLite again.
@@ -214,6 +217,12 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	if h.enforceTagBudget(w, r, ctx) {
 		return
 	}
+	// Per-session budget and iteration caps (#2721): a key's per-session
+	// ceilings refuse here too, before any dispatch or cache answer is
+	// written — the same position the tag budget holds.
+	if h.enforceSessionCaps(w, r, ctx) {
+		return
+	}
 	if !reqBody.Stream && h.SemanticCache != nil && h.SemanticCache.Enabled() {
 		var openAIReq translator.OpenAIRequest
 		if err := json.Unmarshal(body, &openAIReq); err == nil {
@@ -285,6 +294,12 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Model-based spend budget (#2718): the resolved model's ceiling refuses
+	// here, after model resolution and before any dispatch or cache answer
+	// carries the request to a provider.
+	if h.enforceModelBudget(w, r, ctx, modelInfo, modelName) {
+		return
+	}
 	// Same session-slot lift as the Messages lane: a conversation-bound
 	// target pins its opening account even when the client sent no session
 	// identity at all. See withConversationSession.
@@ -310,6 +325,17 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// compares the bytes it is handed against the decoded ones and decodes
 	// for itself when they differ.
 	ctx = withChatBodyDecode(ctx, body)
+
+	// In-flight budget reservation (#2720): the estimated cost is held
+	// against every armed budget dimension before dispatch, so a concurrent
+	// request's check sees this request before the ledger settles it.
+	releaseBudgetHold, stop := h.reserveBudget(ctx, w, peekChatBodyDecode(ctx, body), modelInfo, modelName)
+	if stop {
+		return
+	}
+	if releaseBudgetHold != nil {
+		defer releaseBudgetHold()
+	}
 
 	var requiredCaps map[string]bool
 	if m := peekChatBodyDecode(ctx, body); m != nil {

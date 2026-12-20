@@ -4,13 +4,16 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
+	"9router/proxy/internal/budget"
 	"9router/proxy/internal/constants"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/detection"
+	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
@@ -163,6 +166,10 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil {
 		clientKey = maskAPIKey(caller.Key)
 	}
+	// Per-request spam capture (#2661): the capture middleware stamped the
+	// real client IP on the request; the row rides the bundle's transaction,
+	// so the ledger and the ranking always agree.
+	bundleSpam := spamCaptureFromContext(ctx, clientKey, "success", http.StatusOK)
 	// The three persistence units below leave the response goroutine: the row,
 	// the detail payload and the daily aggregate are booked by the usage
 	// writer in the order they are enqueued here. Everything the client or the
@@ -188,6 +195,30 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		// #2716: the tags the budget gate measured this request under, so the
 		// next one reads its spend from the rows its own turns wrote.
 		Tags: tagLedgerAttribution(ctx),
+		// #2712: the client's per-run cost tag, stored verbatim on the row
+		// so GET /api/usage/by-run returns this call under its run.
+		SessionTag: handlerutil.GetRunTag(ctx),
+		// #2661: the capture row built above, written inside the same tx.
+		Spam: bundleSpam,
+	}
+	// The agent-session aggregate (#2710): the session identity rides the ctx
+	// the chat handlers built, and the counters upsert inside the bundle's
+	// transaction, so they always move with the usage row.
+	bundle.Session = &db.AgentSessionUpsert{
+		ClientKey:       clientKey,
+		ClientSessionID: handlerutil.GetSessionID(ctx),
+		Provider:        info.Provider,
+		Model:           info.Model,
+		ConnectionID:    info.ConnectionID,
+		Cost:            cost,
+		Success:         true,
+		Tokens: db.AgentSessionTokens{
+			Input:         int64(usage.PromptTokens),
+			Output:        int64(usage.CompletionTokens),
+			CacheRead:     int64(cachedTokens),
+			CacheCreation: int64(cacheCreationTokens),
+			Reasoning:     int64(usage.ReasoningTokens()),
+		},
 	}
 
 	// Prometheus mirrors the row that was just inserted: a request is counted
@@ -199,6 +230,17 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		usage.PromptTokens, usage.CompletionTokens,
 		cost*1_000_000, ttftMs,
 	)
+
+	// Session budget attribution (#2721): the served turn's settled cost
+	// lands on the session's process-local counter — the measured number the
+	// gate read — while the hold released at turn end kept the in-flight
+	// window honest. A turn the pricing table cannot price contributes
+	// nothing, the same zero the ledger row records.
+	if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil && caller.MaxBudgetPerSession > 0 {
+		if sessionID := handlerutil.GetSessionID(ctx); sessionID != "" {
+			budget.ChargeSession(caller.Key, sessionID, int64(math.Round(cost*1_000_000)))
+		}
+	}
 
 	// Request-completion webhook (issue #2665): aggregates only, fired
 	// fire-and-forget. The caller key travels in its masked form and the

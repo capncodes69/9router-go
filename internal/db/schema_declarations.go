@@ -133,14 +133,93 @@ var goOnlyColumns = [][3]string{
 	// itself wrote. An empty column reads as "no tags", which every row
 	// written before the feature carries.
 	{"usageHistory", "tags", "TEXT DEFAULT ''"},
+	// #2712 Per-run cost allocation: the client's x-omniroute-session-id run
+	// tag, stored verbatim so GET /api/usage/by-run returns the exact
+	// per-call cost rows one tagged run spent. Empty for untagged requests.
+	{"usageHistory", "sessionTag", "TEXT DEFAULT ''"},
 	// #2716 The tag a key's requests inherit when the request names none of
 	// its own (LiteLLM's virtual-key tags): one normalized tag, empty for no
 	// inheritance. Stored normalized so the ledger write needs no re-normalize.
 	{"apiKeys", "defaultTag", "TEXT DEFAULT ''"},
+	// #2721 Per-session budget and iteration caps (LiteLLM's
+	// max_budget_per_session / max_iterations): what one agent session on the
+	// key may spend (USD micros) and how many calls it may make, so a runaway
+	// agent loop stops at the gateway. requireSessionID refuses a request
+	// that carries no session id (LiteLLM's require_trace_id). 0 means off,
+	// which is every key written before the feature.
+	{"apiKeys", "maxBudgetPerSession", "INTEGER DEFAULT 0"},
+	{"apiKeys", "maxIterations", "INTEGER DEFAULT 0"},
+	{"apiKeys", "requireSessionID", "INTEGER DEFAULT 0"},
+	// #2723 Temporary budget top-up (LiteLLM's temp_budget_increase /
+	// temp_budget_expiry): a bounded one-off raise to the key's period cap
+	// while now < expiry. The base limitMicros is never edited — the raise
+	// lives in its own column, replaces (never stacks) on a re-send, and
+	// reverts at read time once the RFC3339 expiry passes, so no reset job
+	// is needed and spend made during the raise still counts (the ledger
+	// rows are the same ones the base budget sums). 0/"" mean no raise,
+	// which is every key written before the feature.
+	{"apiKeys", "tempBudgetIncreaseMicros", "INTEGER DEFAULT 0"},
+	{"apiKeys", "tempBudgetExpiry", "TEXT DEFAULT ''"},
+}
+
+// trustEventTables is the Go-only table backing the trust inbox (issue #2664,
+// 9router-pro v0.5.109-pro.38 trustEvents): one durable operator-visible event
+// per condition (quota pressure, repeated failed sign-ins), deduplicated while
+// unread and re-armed by clearing. Declared apart from keiRouterTables because
+// it is a ported Pro feature with its own producer set; the column shape
+// mirrors Pro's CREATE TABLE so a future Pro-facing tool reads it unchanged.
+var trustEventTables = []tableDef{
+	{
+		name: "trustEvents",
+		columns: [][2]string{
+			{"id", "INTEGER PRIMARY KEY AUTOINCREMENT"},
+			{"kind", "TEXT NOT NULL"},
+			{"level", "TEXT NOT NULL DEFAULT 'info'"},
+			// The condition the event is about (a key id, an IP); NULL for
+			// subject-less events. Dedupe matches COALESCE(subject, '').
+			{"subject", "TEXT"},
+			{"title", "TEXT NOT NULL"},
+			{"detail", "TEXT"},
+			{"createdAt", "TEXT NOT NULL"},
+			{"read", "INTEGER DEFAULT 0"},
+		},
+		indexes: []string{
+			// The dedupe read (kind + subject + level while unread) runs on
+			// every budget-armed request, so it must be an index seek.
+			"CREATE INDEX IF NOT EXISTS idx_te_dedupe ON trustEvents(kind, subject, level, read)",
+			// The bell's unread poll filters on read and orders newest-first.
+			"CREATE INDEX IF NOT EXISTS idx_te_unread ON trustEvents(read, createdAt, id)",
+		},
+	},
+}
+
+// spamTableDef is the per-request spam capture (issue #2661, behaviour from
+// 9router-pro v0.5.109-pro.29). One row per served /v1 request naming the
+// caller, so the ranking can tell the operator who to block — the piece this
+// fork's blocklist always lacked. ts is a unix-micros integer, the audit_log
+// convention, so the windowed aggregation compares integers on both engines.
+// Lives in keiRouterTables so it is created wherever the other Go-only
+// feature tables are.
+var spamTableDef = tableDef{
+	name: "spam_requests",
+	columns: [][2]string{
+		{"id", "INTEGER PRIMARY KEY AUTOINCREMENT"},
+		{"ts", "INTEGER NOT NULL DEFAULT 0"},
+		{"client_ip", "TEXT NOT NULL DEFAULT ''"},
+		{"country", "TEXT NOT NULL DEFAULT ''"},
+		{"masked_key", "TEXT NOT NULL DEFAULT ''"},
+		{"status", "TEXT NOT NULL DEFAULT ''"},
+		{"status_code", "INTEGER NOT NULL DEFAULT 0"},
+	},
+	indexes: []string{
+		"CREATE INDEX IF NOT EXISTS idx_spam_requests_ts ON spam_requests(ts DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_spam_requests_ip ON spam_requests(client_ip, ts DESC)",
+	},
 }
 
 // keiRouterTables are Go-only tables for KeiRouter port features.
 var keiRouterTables = []tableDef{
+	spamTableDef,
 	{
 		name: "plans",
 		columns: [][2]string{
@@ -522,6 +601,89 @@ var assessmentTables = []tableDef{
 			{"probe_count", "INTEGER DEFAULT 0"},
 			{"created_at", "TEXT NOT NULL"},
 			{"updated_at", "TEXT NOT NULL"},
+		},
+	},
+}
+
+// agentSessionTables is the Go-only table backing per-agent-session usage
+// aggregation (issue #2710, mirror of OmniRoute migration 229 /
+// lib/db/agentSessions.ts): one aggregate row per coding-agent session, keyed
+// by an opaque fingerprint of the client key and the client's session id.
+// Requests without an explicit client session id join the key's most recent
+// anonymous session (client_session_id IS NULL) seen within the idle window.
+// Written from inside WriteUsageBundle's transaction, so a usage row and its
+// session counters always move together. Column names and shapes follow the
+// upstream migration so a Go database stays readable by a future upstream
+// port of the same feature.
+var agentSessionTables = []tableDef{
+	{
+		name: "agent_sessions",
+		columns: [][2]string{
+			{"id", "TEXT PRIMARY KEY"},
+			// The masked CLIENT key the usageHistory row attributes the
+			// request to (#365); '' for unattributed requests. Scoping by
+			// key is what keeps one key from writing into another's session.
+			{"client_key", "TEXT NOT NULL DEFAULT ''"},
+			// The client's own session id; NULL for sessions created by the
+			// idle-window join, which is what the join looks up.
+			{"client_session_id", "TEXT"},
+			{"first_seen_at", "TEXT NOT NULL"},
+			{"last_seen_at", "TEXT NOT NULL"},
+			{"request_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"error_count", "INTEGER NOT NULL DEFAULT 0"},
+			// input is cache-inclusive (the way the usage extractors report
+			// prompt tokens); output includes reasoning.
+			{"tokens_input", "INTEGER NOT NULL DEFAULT 0"},
+			{"tokens_output", "INTEGER NOT NULL DEFAULT 0"},
+			{"tokens_cache_read", "INTEGER NOT NULL DEFAULT 0"},
+			{"tokens_cache_creation", "INTEGER NOT NULL DEFAULT 0"},
+			{"tokens_reasoning", "INTEGER NOT NULL DEFAULT 0"},
+			{"cost", "REAL NOT NULL DEFAULT 0"},
+			{"last_provider", "TEXT"},
+			{"last_model", "TEXT"},
+			{"last_connection_id", "TEXT"},
+		},
+		indexes: []string{
+			// Serves both the idle-window lookup and the dashboard's
+			// per-key listing.
+			"CREATE INDEX IF NOT EXISTS idx_agent_sessions_key_last_seen ON agent_sessions(client_key, last_seen_at DESC)",
+		},
+	},
+}
+
+// modelIntelligenceTables is the Go-only table backing model intelligence
+// scores (issue #2678, port of OmniRoute migration 097_model_intelligence.sql):
+// per-model task-fit rows from the synced Arena ELO leaderboards
+// (source='arena_elo') and from operator overrides (source='user_override').
+// Resolution order is user_override > arena_elo; a model with no row keeps
+// whatever ordering the gateway already produces. Column names follow the
+// issue's field list (model, vendor, category, rank, score, ci, votes,
+// license, source, synced_at) — OmniRoute's elo_raw/confidence pair is carried
+// as ci/votes instead, so a synced row keeps the leaderboard's own numbers.
+var modelIntelligenceTables = []tableDef{
+	{
+		name: "model_intelligence",
+		columns: [][2]string{
+			{"model", "TEXT NOT NULL"},
+			{"vendor", "TEXT NOT NULL DEFAULT ''"},
+			{"category", "TEXT NOT NULL"},
+			{"rank", "INTEGER"},
+			{"score", "REAL NOT NULL"},
+			{"ci", "REAL"},
+			{"votes", "INTEGER"},
+			{"license", "TEXT NOT NULL DEFAULT ''"},
+			{"source", "TEXT NOT NULL"},
+			{"synced_at", "TEXT NOT NULL"},
+			// TTL for synced data; NULL = never expires (overrides).
+			{"expires_at", "TEXT"},
+		},
+		primaryKey: "PRIMARY KEY (model, source, category)",
+		indexes: []string{
+			// Serves the consumption lookup (one batched read per ordering
+			// window) and the per-source health/clear queries.
+			"CREATE INDEX IF NOT EXISTS idx_mi_model_category ON model_intelligence (model, category)",
+			"CREATE INDEX IF NOT EXISTS idx_mi_source ON model_intelligence (source)",
+			"CREATE INDEX IF NOT EXISTS idx_mi_expires ON model_intelligence (expires_at) WHERE expires_at IS NOT NULL",
 		},
 	},
 }

@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -17,6 +18,11 @@ import (
 	"9router/proxy/internal/semanticcache"
 	"github.com/go-chi/chi/v5"
 )
+
+// trustEventSinkTimeout bounds the best-effort login-fail event write: it
+// runs without a request context, so a wedged store delays the login response
+// by at most this.
+const trustEventSinkTimeout = 2 * time.Second
 
 // Default probe URLs for proxy pool health checks.
 const (
@@ -94,6 +100,18 @@ func NewDashboardHandler(repo *db.Repo, ts ...*shared.TokenSaverConfig) *Dashboa
 	}
 	if len(ts) > 0 && ts[0] != nil {
 		h.TokenSaver = ts[0]
+	}
+	// Trust-inbox producer wiring (issue #2664): the dashboard login handler
+	// owns the only production RecordLoginFail call sites, so the sink is
+	// wired to this handler's repo here. Best-effort by contract: the repo
+	// wrapper swallows errors, and the bounded context caps a wedged store
+	// at trustEventSinkTimeout instead of stalling the login response.
+	if repo != nil {
+		auth.SetLoginFailSink(func(ip string, fails int) {
+			ctx, cancel := context.WithTimeout(context.Background(), trustEventSinkTimeout)
+			defer cancel()
+			repo.RecordRepeatedFailedSignins(ctx, ip, fails)
+		})
 	}
 	// The preset auto-sync worker is resolved per request rather than stored
 	// (see syncStore): the loop is started once for the process by
@@ -344,9 +362,19 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Post("/blocked-ips", h.HandleBlockIP)
 		r.Delete("/blocked-ips", h.HandleUnblockIP)
 
+		// Spam ranking (issue #2661): windowed per-IP ranking, the recent
+		// per-request capture log, and the blocklist in one read.
+		r.Get("/spam-ranking", h.HandleGetSpamRanking)
+
 		// Security: live login lockouts and the per-IP unlock.
 		r.Get("/security/lockouts", h.HandleListLoginLockouts)
 		r.Post("/security/lockouts", h.HandleUnlockLoginLockout)
+
+		// Trust inbox (issue #2664): the durable notification list the
+		// dashboard bell reads. Static /notifications, registered before any
+		// parameterised sibling for the usual chi reason.
+		r.Get("/notifications", h.HandleGetNotifications)
+		r.Post("/notifications", h.HandleNotificationActions)
 
 		// TOTP second factor for dashboard login (issue #2663).
 		r.Get("/auth/totp", h.HandleAuthTotpGet)
@@ -361,6 +389,8 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		r.Get("/models/disabled", h.HandleGetDisabledModels)
 		r.Put("/models/disabled/{provider}", h.HandleSaveDisabledModels)
 		r.Get("/models/inventory", h.HandleGetModelInventory)
+		r.Get("/models/routable", h.HandleGetRoutableModels)
+		r.Get("/models/route-check", h.HandleCheckModelRoute)
 		r.Post("/models/auto-disable", h.HandleAutoDisableModels)
 		r.Get("/models/health", h.HandleGetModelHealth)
 		r.Put("/models/health", h.HandleSaveModelHealth)
@@ -374,6 +404,23 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		// this table is mounted by tests only; a route added here alone 404s
 		// on the real server.
 		r.Get("/jobs", h.HandleGetJobs)
+
+		// Model intelligence (issue #2678): sync status/trigger/clear and
+		// the operator override CRUD. Registered in SetupDashboardRoutes
+		// too — this table is mounted by tests only; a route added here
+		// alone 404s on the real server.
+		r.Get("/intelligence/sync", h.HandleGetIntelligenceSync)
+		r.Post("/intelligence/sync", h.HandlePostIntelligenceSync)
+		r.Delete("/intelligence/sync", h.HandleDeleteIntelligenceSync)
+		r.Get("/intelligence/overrides", h.HandleListIntelligenceOverrides)
+		r.Post("/intelligence/overrides", h.HandleSetIntelligenceOverride)
+		r.Delete("/intelligence/overrides", h.HandleDeleteIntelligenceOverride)
+
+		// Agent-session usage aggregation (issue #2710): the per-session
+		// usage listing behind the usage dashboard's drill-down. Registered
+		// in SetupDashboardRoutes too — this table is mounted by tests only;
+		// a route added here alone 404s on the real server.
+		r.Get("/agent-sessions", h.HandleGetAgentSessions)
 
 		// Connection assessment engine (issue #2683): POST runs one
 		// probe/categorize/self-heal sweep, GET reads the stored verdicts.
@@ -433,6 +480,11 @@ func RegisterRoutes(r chi.Router, h *DashboardHandler) {
 		// AutoClaw credits. A static segment registered before the
 		// {connectionId} route for the same reason as api-keys above.
 		r.Get("/usage/autoclaw-credits", h.HandleGetAutoClawCredits)
+		// Per-run cost rows (#2712): the exact per-call cost rows a client
+		// run tag spent. Registered in SetupDashboardRoutes too — this table
+		// is mounted by tests only; a route added here alone 404s on the
+		// real server.
+		r.Get("/usage/by-run", h.HandleUsageByRun)
 		r.Get("/usage/{connectionId}", h.HandleGetConnectionUsage)
 		// Codex reset credits. These sit one segment deeper than the
 		// per-connection usage route, so chi matches them without the static
