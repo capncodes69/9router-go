@@ -76,13 +76,8 @@ func IsCanonicalOpenCodeSession(id string) bool {
 	return OpenCodeSessionDescendingRegex.MatchString(trimmed[4:16])
 }
 
-// opencodeStableSessionTTL bounds how long an idle stable session is reused
-// before a fresh one is minted. A var so tests can shrink the window.
 var opencodeStableSessionTTL = 30 * time.Minute
 
-// opencodeStableSessionLimit bounds the stable-session map: at the limit the
-// oldest key is evicted. Eviction and expiry are lazy (checked on read), so no
-// background goroutine runs for this cache.
 const opencodeStableSessionLimit = 1024
 
 var (
@@ -123,6 +118,9 @@ func StableOpenCodeSessionID(key string) string {
 		return entry.id
 	}
 	id := GenerateOpenCodeSessionID()
+	// Strip the key's old order positions before appending: a stale duplicate
+	// makes lazy eviction delete this LIVE entry through the old position.
+	removeOrder(key)
 	opencodeStableSessions[key] = opencodeStableEntry{id: id, lastUsed: now, uses: 1}
 	opencodeStableOrder = append(opencodeStableOrder, key)
 	for len(opencodeStableOrder) > opencodeStableSessionLimit {
@@ -131,6 +129,16 @@ func StableOpenCodeSessionID(key string) string {
 		delete(opencodeStableSessions, oldest)
 	}
 	return id
+}
+
+func removeOrder(key string) {
+	out := opencodeStableOrder[:0]
+	for _, k := range opencodeStableOrder {
+		if k != key {
+			out = append(out, k)
+		}
+	}
+	opencodeStableOrder = out
 }
 
 // ExpireStableOpenCodeSession retires the stable session minted for key, but
@@ -145,12 +153,7 @@ func ExpireStableOpenCodeSession(key, id string) bool {
 		return false
 	}
 	delete(opencodeStableSessions, key)
-	for i, k := range opencodeStableOrder {
-		if k == key {
-			opencodeStableOrder = append(opencodeStableOrder[:i], opencodeStableOrder[i+1:]...)
-			break
-		}
-	}
+	removeOrder(key)
 	return true
 }
 

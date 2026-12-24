@@ -15,8 +15,6 @@ import (
 	"9router/proxy/internal/translator"
 )
 
-// ---- Codex Responses API SSE → Chat SSE ----
-
 func handleCodexStream(w http.ResponseWriter, req *Request, upstream io.Reader) error {
 	// Hold the Responses handshake before any header is written, so a startup
 	// overload inside the HTTP 200 stream can fail over to another account
@@ -68,7 +66,7 @@ func handleCodexStream(w http.ResponseWriter, req *Request, upstream io.Reader) 
 
 				out := ProcessCodexEvent(data, state, responseID, created)
 				for _, chunk := range out {
-					markTTFT(req, req.StartTime)
+					markTTFT(req.TTFT, req.StartTime)
 					if req.ResponseBuf != nil {
 						_, _ = req.ResponseBuf.Write([]byte(chunk))
 					}
@@ -138,7 +136,7 @@ func handleCodexStream(w http.ResponseWriter, req *Request, upstream io.Reader) 
 				if translated == nil {
 					continue
 				}
-				markTTFT(req, req.StartTime)
+				markTTFT(req.TTFT, req.StartTime)
 				if req.ResponseBuf != nil {
 					_, _ = req.ResponseBuf.Write(translated)
 				}

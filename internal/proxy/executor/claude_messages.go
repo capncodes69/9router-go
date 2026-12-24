@@ -45,7 +45,7 @@ func handleClaudeMessagesStream(w http.ResponseWriter, req *Request, upstream io
 		flusher := proxy.WriteSSEHeaders(hw)
 		var streamUsage *translator.OpenAIUsage
 		writeFrame := func(evType string, payload []byte) {
-			markTTFT(req, startTime)
+			markTTFT(req.TTFT, startTime)
 			var frame []byte
 			if evType != "" {
 				frame = append([]byte("event: "+evType+"\ndata: "), payload...)
@@ -193,7 +193,7 @@ func handleClaudeMessagesStream(w http.ResponseWriter, req *Request, upstream io
 			return
 		}
 
-		markTTFT(req, req.StartTime)
+		markTTFT(req.TTFT, req.StartTime)
 		if req.ResponseBuf != nil {
 			_, _ = req.ResponseBuf.Write(out)
 		}
@@ -281,8 +281,6 @@ func handleClaudeMessagesStream(w http.ResponseWriter, req *Request, upstream io
 	return err
 }
 
-// handleClaudeMessagesNonStream handles non-streaming Claude Messages responses,
-// translating Claude JSON to OpenAI JSON when the downstream client is an OpenAI client.
 func handleClaudeMessagesNonStream(w http.ResponseWriter, req *Request, upstream io.Reader) error {
 	body, err := io.ReadAll(io.LimitReader(upstream, constants.MaxUpstreamBodyBytes))
 	if err != nil {

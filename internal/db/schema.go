@@ -42,11 +42,6 @@ func EnsureCoreSchema(db *sql.DB) error {
 	return ensureSchema(db, engineOfHandle(db))
 }
 
-// engineOfHandle inspects db's concrete driver type to pick an engine. The
-// process-wide handle opened by InitGlobalDatabase already records its engine
-// in CurrentEngine, but a handle opened directly (dbmigrate, tests) does not,
-// so we sniff the driver. pgx/stdlib registers *stdlib.Driver; modernc
-// registers *sqlite.Driver.
 func engineOfHandle(db *sql.DB) Engine {
 	if db == nil {
 		return EngineSQLite
@@ -62,9 +57,6 @@ func engineOfHandle(db *sql.DB) Engine {
 	return EngineSQLite
 }
 
-// ensureSchema is the single engine dispatch point for schema bootstrap.
-// SQLite keeps the EnsureCoreSchemaSQLite path unchanged; PostgreSQL uses the
-// mirror DDL in schema_postgres.go.
 func ensureSchema(db *sql.DB, engine Engine) error {
 	if engine == EnginePostgres {
 		return schemaPostgres(context.Background(), db)
@@ -72,8 +64,6 @@ func ensureSchema(db *sql.DB, engine Engine) error {
 	return ensureSchemaSQLite(db)
 }
 
-// ensureSchemaSQLite is the historical SQLite bootstrap, byte-for-byte what
-// EnsureCoreSchema did before PostgreSQL became a supported engine.
 func ensureSchemaSQLite(db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("core schema: nil db")
@@ -174,13 +164,6 @@ func EnsureAdditiveColumns(db *sql.DB) error {
 	return nil
 }
 
-// tableExistsOnDB reports whether a table is present, probed through the
-// catalog of the engine db belongs to: sqlite_master on SQLite,
-// information_schema on PostgreSQL. Probing a catalog that actually exists on
-// this engine is what keeps "the table is absent" distinguishable from "this
-// probe failed" — a probe of sqlite_master on PostgreSQL errors with
-// relation "sqlite_master" does not exist (42P01) and every caller reads that
-// as an answer instead of a failure.
 func tableExistsOnDB(db *sql.DB, table string) (bool, error) {
 	if engineOfHandle(db) == EnginePostgres {
 		return pgTableExists(context.Background(), db, table)
@@ -319,7 +302,6 @@ func EnsureTeamTables(db *sql.DB) error {
 	return nil
 }
 
-// ensureTable is the SQLite + PG table-shape applier.
 func ensureTable(db *sql.DB, t tableDef) error {
 	defs := make([]string, 0, len(t.columns)+1)
 	for _, c := range t.columns {
@@ -336,6 +318,17 @@ func ensureTable(db *sql.DB, t tableDef) error {
 	for _, c := range t.columns {
 		if err := addColumnIfMissing(db, t.name, c[0], c[1]); err != nil {
 			return err
+		}
+	}
+	// An index may reference a Go-only additive column (idx_ak_lookup reads
+	// apiKeys.lookupHash), which the additive pass would only add after this
+	// loop — so a fresh or legacy bootstrap failed with "no such column".
+	// Ensure this table's additive columns before its indexes.
+	for _, c := range goOnlyColumns {
+		if c[0] == t.name {
+			if err := addColumnIfMissing(db, t.name, c[1], c[2]); err != nil {
+				return err
+			}
 		}
 	}
 	for _, idx := range t.indexes {

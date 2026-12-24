@@ -1,14 +1,3 @@
-// Package acp implements the Agent Client Protocol (ACP) transport shared by
-// the CLI-backed providers (agy-acp, opencode-acp).
-//
-// ACP is newline-delimited JSON-RPC 2.0 over a child process's stdin/stdout.
-// This package owns the protocol mechanics — the JSON-RPC client, the
-// session/update parsing and the loopback MCP server that carries a client's
-// own tools to the agent — so each provider package only carries what is
-// genuinely specific to its CLI.
-//
-// Nothing here knows about a provider. Provider-specific wire rules stay in
-// their own package (AGENTS.md §3.C).
 package acp
 
 import (
@@ -56,7 +45,6 @@ type Notification struct {
 	Params json.RawMessage
 }
 
-// rpcRequest is a pending response correlation entry.
 type rpcRequest struct {
 	resp chan RPCMessage
 }
@@ -101,15 +89,10 @@ func NewPipeClient(stdin io.WriteCloser, stdout io.ReadCloser, stderr io.ReadClo
 	return c
 }
 
-// Dispatch feeds one raw JSON-RPC line into the client. A caller that reads
-// the agent's output itself (rather than through Start) uses this to hand the
-// frames to the client.
 func (c *Client) Dispatch(line []byte) {
 	c.dispatch(line)
 }
 
-// ReadLoop reads the agent's output until it ends. A caller that owns the
-// stdout pipe (rather than using Start) starts it itself.
 func (c *Client) ReadLoop() {
 	c.readLoop()
 }
@@ -165,10 +148,19 @@ func Start(ctx context.Context, cmd *exec.Cmd) (*Client, error) {
 			}
 		}
 	}()
-	go func() {
-		<-ctx.Done()
-		c.Close()
-	}()
+	// Watch for cancellation only when the context can fire: the agy warm
+	// pool spawns workers on context.Background(), whose Done() is nil and
+	// would block this goroutine forever. c.done also wakes the watcher so a
+	// client closed before cancellation does not linger.
+	if done := ctx.Done(); done != nil {
+		go func() {
+			select {
+			case <-done:
+				c.Close()
+			case <-c.done:
+			}
+		}()
+	}
 	return c, nil
 }
 
@@ -261,8 +253,6 @@ func (c *Client) dispatch(line []byte) {
 	}
 }
 
-// Call sends a JSON-RPC request and waits for the correlated response. It
-// fails promptly when the subprocess exits.
 func (c *Client) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := c.nextID.Add(1)
 	idBytes, _ := json.Marshal(id)
@@ -305,8 +295,6 @@ func (c *Client) Call(ctx context.Context, method string, params any) (json.RawM
 	}
 }
 
-// Notify sends a JSON-RPC response to a server-initiated request (e.g. a
-// permission prompt), without expecting a reply.
 func (c *Client) Notify(id json.RawMessage, result any) error {
 	payload, err := json.Marshal(struct {
 		JSONRPC string          `json:"jsonrpc"`
@@ -322,8 +310,6 @@ func (c *Client) Notify(id json.RawMessage, result any) error {
 	return err
 }
 
-// Notification sends a JSON-RPC notification (no id, no reply expected),
-// e.g. session/cancel to abort an in-flight prompt on a pooled worker.
 func (c *Client) Notification(method string, params any) error {
 	payload, err := json.Marshal(struct {
 		JSONRPC string `json:"jsonrpc"`
@@ -339,14 +325,10 @@ func (c *Client) Notification(method string, params any) error {
 	return err
 }
 
-// Notifications exposes the bounded notification queue.
 func (c *Client) Notifications() <-chan Notification { return c.notifyCh }
 
-// Done is closed when the subprocess has exited.
 func (c *Client) Done() <-chan struct{} { return c.done }
 
-// ProcessError describes why the subprocess is gone. It is exported because a
-// caller that owns the client (not this package) reports it.
 func (c *Client) ProcessError() error {
 	c.errMu.Lock()
 	defer c.errMu.Unlock()
@@ -359,9 +341,6 @@ func (c *Client) ProcessError() error {
 	return fmt.Errorf("acp subprocess exited")
 }
 
-// Close terminates the subprocess and releases its pipes. Idempotent. It
-// waits for the process to fully exit so callers may delete its executable
-// (Windows holds the image file until exit).
 func (c *Client) Close() {
 	c.closeDone()
 	_ = c.stdin.Close()

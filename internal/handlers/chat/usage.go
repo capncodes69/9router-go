@@ -2,6 +2,8 @@ package chat
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"fmt"
 	"math"
@@ -23,9 +25,12 @@ import (
 	"9router/proxy/internal/webhook"
 )
 
-// shouldLogRequestDetail reports whether a request detail row may be written.
-// The settings row is the request's own holder, so the check costs no read of
-// its own on the request path.
+func reqIDNonce() string {
+	var b [4]byte
+	_, _ = crand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 func (h *ChatHandler) shouldLogRequestDetail(ctx context.Context, isError bool) bool {
 	if h == nil || h.Repo == nil {
 		return true
@@ -43,7 +48,6 @@ func (h *ChatHandler) shouldLogRequestDetail(ctx context.Context, isError bool) 
 	return true
 }
 
-// LogUsage is the exported method to persist a usage record and update connection metadata.
 func (h *ChatHandler) LogUsage(ctx context.Context, info *UsageLogInfo, usage *translator.OpenAIUsage, latencyMs int64, requestBody []byte, metrics *streamMetrics) {
 	h.logUsage(ctx, info, usage, latencyMs, requestBody, metrics)
 }
@@ -270,7 +274,11 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	}
 
 	now := time.Now().UTC()
-	reqID := fmt.Sprintf("%d-%s", now.UnixMilli(), info.Model)
+	// The crypto/rand suffix keeps concurrent turns to one model (the normal
+	// agent-loop pattern) off the same id: UnixMilli+model collided, and the
+	// requestDetails insert is ON CONFLICT(id) DO NOTHING, so the loser's row
+	// was silently dropped (#2826).
+	reqID := fmt.Sprintf("%d-%s-%s", now.UnixMilli(), info.Model, reqIDNonce())
 
 	if h.Repo != nil && (info.SavedTokens > 0 || info.OriginalInputTokens > 0) {
 		mode := resolveCompressionMode(h.TokenSaver)

@@ -106,9 +106,6 @@ func resolveApiKey(ctx context.Context, repo *db.Repo, lookup, plaintext string)
 	return apiKey, nil
 }
 
-// verifyApiKey checks the secret against the row. A row written before issue
-// #199 carries an argon2id verifier and is confirmed with it; every other row
-// was matched on the plaintext column itself, so there is nothing left to check.
 func verifyApiKey(plaintext string, apiKey *models.APIKey) bool {
 	if apiKey.KeyHash == nil || *apiKey.KeyHash == "" {
 		return true
@@ -121,7 +118,9 @@ func isApiKeyExpired(apiKey *models.APIKey, now time.Time) bool {
 		return false
 	}
 	expires, err := time.Parse(time.RFC3339, *apiKey.ExpiresAt)
-	return err == nil && now.After(expires)
+	// Fail closed: an unparseable ExpiresAt is a corrupted row, and expiry
+	// denies access rather than granting it.
+	return err != nil || now.After(expires)
 }
 
 // GetAuthenticatedApiKey retrieves the authenticated APIKey object from the request context.

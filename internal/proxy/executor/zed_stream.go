@@ -1,32 +1,23 @@
 package executor
 
-// Zed's completion stream is JSON Lines, not Server-Sent Events.
-//
-// Each line is one complete JSON object — the provider's native event
-// ("message_start", "content_block_delta", …) — and the lines are separated
-// by a single "\n". There is no "data:" prefix and no blank-line event
-// terminator, so the repository's SSE scanner reads the whole stream as one
-// payload and every translation fails on it.
-//
-// The adapter below rewrites the JSON Lines stream into the SSE framing the
-// existing bridges expect, without changing a single byte of the event
-// payloads themselves. The provider-native events are then translated by the
-// stock Claude and Codex bridges.
-
 import (
 	"bufio"
 	"bytes"
 	"encoding/json/jsontext"
 	"io"
+	"net/http"
 
 	json "encoding/json/v2"
+
+	"9router/proxy/internal/proxy"
 )
 
 // zedJSONLToSSE rewrites a JSON Lines stream as SSE. It also unwraps Zed's
 // own envelope: a line may be {"event":<provider chunk>} or
 // {"status":<status object>} (upstream unwrapZedLine). Status frames are not
-// provider events — a `failed` status becomes an OpenAI error chunk the
-// bridges can translate, and `stream_ended` / [DONE] terminate the stream.
+// provider events — a `failed` status becomes an in-band OpenAI error frame
+// the bridges translate into an upstream failure (failover acts), and
+// `stream_ended` / [DONE] terminate the stream.
 func zedJSONLToSSE(r io.Reader) io.Reader {
 	pr, pw := io.Pipe()
 	go func() {
@@ -60,7 +51,18 @@ func zedJSONLToSSE(r io.Reader) io.Reader {
 			if payload == nil {
 				continue
 			}
-			writeSSEFrame(pw, payload)
+			if bytes.HasPrefix(payload, []byte("data: ")) {
+				// A failed status arrives as a complete in-band error frame
+				// (proxy.BuildStreamErrorBytes): write it verbatim instead of
+				// re-prefixed, so DetectInbandSSEError sees `data: {"error":…}`.
+				if !writeRawFrame(pw, payload) {
+					return
+				}
+				continue
+			}
+			if !writeSSEFrame(pw, payload) {
+				return
+			}
 		}
 		_ = pw.CloseWithError(scanner.Err())
 	}()
@@ -85,8 +87,9 @@ func writeRawFrame(w io.Writer, line []byte) bool {
 }
 
 // zedUnwrapLine returns the JSON payload to forward for one upstream line.
-// Non-event/non-status lines pass through; a failed status becomes an OpenAI
-// chat chunk with the error text; a stream-ended status becomes [DONE].
+// Non-event/non-status lines pass through; a failed status becomes an in-band
+// OpenAI error frame (DetectInbandSSEError); a stream-ended status becomes
+// [DONE].
 func zedUnwrapLine(line []byte) []byte {
 	var obj map[string]jsontext.Value
 	if err := json.Unmarshal(line, &obj); err != nil {
@@ -108,7 +111,7 @@ func zedUnwrapLine(line []byte) []byte {
 				return []byte("[DONE]")
 			}
 			if kind == "failed" {
-				return []byte(`{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"[Zed error] request failed"},"finish_reason":"stop"}]}`)
+				return proxy.BuildStreamErrorBytes(http.StatusBadGateway, "[Zed error] request failed", proxy.SSEFormatOpenAI)
 			}
 		}
 		return nil
@@ -129,18 +132,11 @@ func zedUnwrapLine(line []byte) []byte {
 		if message == "" {
 			message = "request failed"
 		}
-		chunk := map[string]any{
-			"object": "chat.completion.chunk",
-			"choices": []any{map[string]any{
-				"index":         0,
-				"delta":         map[string]any{"content": "[Zed error] " + message},
-				"finish_reason": "stop",
-			}},
-		}
-		if out, err := json.Marshal(chunk); err == nil {
-			return out
-		}
-		return nil
+		// A refusal is an upstream failure, not an answer: emit the in-band
+		// error frame the bridges detect (DetectInbandSSEError) so the turn is
+		// reported and combo failover rotates (issue #2821). The frame arrives
+		// pre-framed and the adapter writes it verbatim.
+		return proxy.BuildStreamErrorBytes(http.StatusBadGateway, "[Zed error] "+message, proxy.SSEFormatOpenAI)
 	}
 	if kind == "stream_ended" || status["stream_ended"] == true || status["stream_ended"] == "true" {
 		return []byte("[DONE]")
@@ -157,9 +153,6 @@ func firstZedStatusString(status map[string]any, keys ...string) string {
 	return ""
 }
 
-// zedLooksLikeJSONL reports whether a body is a JSON Lines stream rather than
-// an SSE one. A JSON Lines body starts with a JSON object; an SSE body starts
-// with "data:" or "event:".
 func zedLooksLikeJSONL(body []byte) bool {
 	trimmed := bytes.TrimLeft(body, " \t\r\n")
 	if len(trimmed) == 0 {
@@ -171,7 +164,6 @@ func zedLooksLikeJSONL(body []byte) bool {
 	return trimmed[0] == '{' || trimmed[0] == '['
 }
 
-// readAllFramed re-frames a complete JSON Lines body as SSE.
 func readAllFramed(body []byte) []byte {
 	framed, err := io.ReadAll(zedJSONLToSSE(bytes.NewReader(body)))
 	if err != nil {

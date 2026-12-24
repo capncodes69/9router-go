@@ -150,7 +150,7 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 			)
 		}
 		emit := func(chunk map[string]any) error {
-			markTTFT(req, req.StartTime)
+			markTTFT(req.TTFT, req.StartTime)
 			b, jerr := json.Marshal(chunk)
 			if jerr != nil {
 				return jerr
@@ -197,7 +197,7 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 			}
 			if ev.Kind == agy.UpdateText && ev.Text != "" {
 				if first {
-					markTTFT(req, req.StartTime)
+					markTTFT(req.TTFT, req.StartTime)
 				}
 				first = false
 				_ = emit(base([]map[string]any{{"index": 0, "delta": map[string]any{"content": ev.Text}, "finish_reason": nil}}))
@@ -351,9 +351,6 @@ func jsonError(msg string) []byte {
 	return b
 }
 
-// seedToolResults maps tool names to their prior results from the OpenAI
-// message history, so a multi-turn tool call gets the real data instead of an
-// "awaiting result" placeholder.
 func seedToolResults(messages []agy.ChatMessage) map[string]string {
 	byID := map[string]string{}
 	byName := map[string]string{}

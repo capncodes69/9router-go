@@ -29,6 +29,9 @@ func TranslateOpenAIToGeminiWithSession(openaiBody []byte, sessionID string, api
 		MaxCompletionTokens *int           `json:"max_completion_tokens,omitempty"`
 		TopP                *float64       `json:"top_p,omitempty"`
 		TopK                *int           `json:"top_k,omitempty"`
+		Stop                jsontext.Value `json:"stop,omitempty"`
+		FrequencyPenalty    *float64       `json:"frequency_penalty,omitempty"`
+		PresencePenalty     *float64       `json:"presence_penalty,omitempty"`
 		Stream              bool           `json:"stream,omitempty"`
 		Tools               jsontext.Value `json:"tools,omitempty"`
 		ToolChoice          jsontext.Value `json:"tool_choice,omitempty"`
@@ -324,6 +327,17 @@ func TranslateOpenAIToGeminiWithSession(openaiBody []byte, sessionID string, api
 		if oreq.TopK != nil {
 			genConfig["topK"] = *oreq.TopK
 		}
+		if oreq.FrequencyPenalty != nil {
+			genConfig["frequencyPenalty"] = *oreq.FrequencyPenalty
+		}
+		if oreq.PresencePenalty != nil {
+			genConfig["presencePenalty"] = *oreq.PresencePenalty
+		}
+	}
+	// OpenAI stop is a string or a string array; claudeStopSequences already
+	// validates exactly that shape into []string.
+	if stopSeqs := claudeStopSequences(oreq.Stop); stopSeqs != nil {
+		genConfig["stopSequences"] = stopSeqs
 	}
 	maxTokens := oreq.MaxTokens
 	if maxTokens == nil {
@@ -419,7 +433,6 @@ func isGemini4Model(model string) bool {
 	return strings.Contains(m, "gemini-4") || strings.Contains(m, "gemini-argon")
 }
 
-// moveFunctionResponsesLast places all functionResponse parts at the end of the parts array for Gemini 4 models.
 func moveFunctionResponsesLast(parts []GeminiPart) []GeminiPart {
 	var nonResp []GeminiPart
 	var resp []GeminiPart
@@ -444,10 +457,6 @@ func extractThoughtSig(id string) string {
 	return ""
 }
 
-// geminiCleanToolCallID drops the "__ts__<sig>" transport suffix from a tool
-// call id, leaving the id the client actually sees. The suffix is a 9router-go
-// encoding for carrying a thought signature back to Gemini, so it must never
-// reach the wire nor appear on one side of a call/response pair only.
 func geminiCleanToolCallID(id string) string {
 	if ts := strings.LastIndex(id, "__ts__"); ts != -1 {
 		return id[:ts]
@@ -470,10 +479,6 @@ func newToolCallIDUniquifier() *toolCallIDUniquifier {
 	return &toolCallIDUniquifier{used: make(map[string]bool)}
 }
 
-// next returns an id unique among those already handed out. The state is
-// deliberately NOT a map from id to a fixed replacement: two calls sharing an
-// id must end up with two DIFFERENT emitted ids, so each call takes the next
-// free slot rather than looking up a memoised answer.
 func (u *toolCallIDUniquifier) next(id string) string {
 	if id == "" {
 		return id

@@ -42,7 +42,6 @@ func (c *cacheCaptureWriter) Write(b []byte) (int, error) {
 	return c.ResponseWriter.Write(b)
 }
 
-// HandleChatCompletions handles POST /v1/chat/completions (OpenAI format requests).
 func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -256,7 +255,7 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// whole, and hashing it would mean buffering the response this layer exists
 	// to avoid.
 	if !reqBody.Stream && h.PromptCache != nil && h.TokenSaver != nil && h.TokenSaver.PromptCacheEnabled() {
-		if key, ok := promptcache.HashRequest(reqBody.Model, body, steer); ok {
+		if key, ok := promptcache.HashRequest(reqBody.Model, body, steer, cacheCtl.Namespace); ok {
 			// A bypass or force-refresh request skips the exact layer's
 			// lookup too — the capture below still stores the fresh answer.
 			if !cacheCtl.Bypass && !cacheCtl.ForceRefresh {
@@ -407,19 +406,6 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	h.handleSingleModel(ctx, w, body, modelInfo, reqBody.Stream, false)
 }
 
-// applyCapacityAdapter augments a combo's model list with the capacity-adapter
-// pool and reports the strategy that must govern the resulting list.
-//
-// The pool exists precisely because none of the combo's own models can serve
-// the request (a text-only combo receiving an image, say), so it is prepended
-// and must be tried before the combo's own list. Handing the combo's own
-// strategy to the augmented list instead used to fold the adapter model into
-// the combo's rotation: with strategy round-robin, combo-wombo (whose only
-// entry is oc/space-bunny-free, which reports no vision) alternated every turn
-// between its own model and ag/gemini-3.8-flash-high, so traffic to a provider
-// absent from the combo appeared to leak out of it. An augmented list is
-// therefore governed by the adapter's own strategy; the combo's strategy
-// applies only when nothing was injected.
 func (h *ChatHandler) applyCapacityAdapter(ctx context.Context, comboModels []string, required map[string]bool, comboStrategy, requestedModel, keyID string) ([]string, string, []string) {
 	augmented, adapterStrategy := h.AugmentModelsWithCapacityAdapter(ctx, comboModels, required, keyID)
 	if len(augmented) == len(comboModels) {
@@ -437,6 +423,8 @@ func (h *ChatHandler) applyCapacityAdapter(ctx context.Context, comboModels []st
 // handleSingleModel resolves a single ModelInfo and forwards the request upstream.
 func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWriter, body []byte, modelInfo *ModelInfo, isStream bool, translateResponse bool) {
 	cw := newCommittedResponseWriter(w)
+	cw.stream = isStream
+	cw.responsesClient = translator.IsResponsesClient(ctx)
 	// The capability scan's decode rides ctx when nothing rewrote the body
 	// since; take it once instead of decoding the MB-class body again. Any
 	// rewrite in between (a trim, a media strip, a token saver) leaves the
@@ -474,7 +462,6 @@ func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWrit
 		}
 		var ue *upstreamError
 		if errors.As(result, &ue) {
-			cw.Header().Set("Content-Type", "application/json")
 			// Forward only Retry-After. ue.Header can also carry the failed
 			// upstream response's own framing headers (Content-Length,
 			// Transfer-Encoding); copying those makes the reply advertise a
@@ -487,8 +474,13 @@ func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWrit
 			if ra := clientRetryAfter(ue); ra != "" {
 				cw.Header().Set("Retry-After", ra)
 			}
+			if cw.stream {
+				writeSSEError(cw, ue.StatusCode, ue.Body)
+				return
+			}
+			cw.Header().Set("Content-Type", "application/json")
 			cw.WriteHeader(ue.StatusCode)
-			cw.Write(ue.Body)
+			_, _ = cw.Write(ue.Body)
 			return
 		}
 		handlerutil.WriteJSONError(cw, http.StatusBadGateway, fmt.Sprintf("upstream error: %v", result))
@@ -536,8 +528,6 @@ func (h *ChatHandler) HandleResponsesCompact(w http.ResponseWriter, r *http.Requ
 	h.HandleResponses(w, newReq)
 }
 
-// HandleOllamaChat handles Ollama-compatible /v1/api/chat endpoint.
-// POST /v1/api/chat
 func (h *ChatHandler) HandleOllamaChat(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {

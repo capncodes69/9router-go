@@ -15,8 +15,6 @@ import (
 	"9router/proxy/internal/translator"
 )
 
-// ---- CommandCode NDJSON → OpenAI SSE ----
-
 type CommandcodeStreamState struct {
 	ResponseID    string
 	Created       int64
@@ -207,7 +205,7 @@ func handleCommandcodeStream(w http.ResponseWriter, req *Request, upstream io.Re
 		flusher, _ := w.(http.Flusher)
 		for _, chunk := range chunks {
 			if semanticToken(chunk) {
-				markTTFT(req, req.StartTime)
+				markTTFT(req.TTFT, req.StartTime)
 			}
 			if req.ResponseBuf != nil {
 				_, _ = fmt.Fprintf(req.ResponseBuf, "data: %s\n\n", chunk)
@@ -507,9 +505,6 @@ func mapCommandcodeFinishReason(reason string) string {
 	}
 }
 
-// commandcodeTokenField reads the first present numeric key; Command Code
-// emits AI SDK v5 names (inputTokens/outputTokens), older shapes used
-// promptTokens/completionTokens.
 func commandcodeTokenField(m map[string]any, keys ...string) (float64, bool) {
 	for _, k := range keys {
 		switch v := m[k].(type) {

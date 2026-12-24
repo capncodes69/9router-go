@@ -315,8 +315,6 @@ func TestAutoUpdate_StatusAndToggle(t *testing.T) {
 	}
 }
 
-// platformBinaryAsset is the release asset name for the platform the tests run
-// on, which is the entry the checksum manifest has to carry.
 func platformBinaryAsset() string {
 	name := fmt.Sprintf("9router-go_%s_%s", runtime.GOOS, runtime.GOARCH)
 	if runtime.GOOS == "windows" {
@@ -325,8 +323,6 @@ func platformBinaryAsset() string {
 	return name
 }
 
-// releaseServer serves the release endpoints the cycle needs; the handlers
-// capture `base` after the call, so the asset URLs can point back here.
 func releaseServer(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(handler))
@@ -494,9 +490,6 @@ func TestAssetFileName(t *testing.T) {
 	}
 }
 
-// updateAssetTarGz packs payload as the single entry of a .tar.gz, so the
-// checksum a release publishes for the archive is the digest of the extracted
-// binary PerformSelfUpdate compares against.
 func updateAssetTarGz(t *testing.T, payload []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -517,9 +510,6 @@ func updateAssetTarGz(t *testing.T, payload []byte) []byte {
 	return buf.Bytes()
 }
 
-// stubRunningBinary stands in for the executable PerformSelfUpdate swaps, so the
-// tests can observe the file it leaves behind without renaming the running test
-// binary itself.
 func stubRunningBinary(t *testing.T, payload []byte) string {
 	t.Helper()
 	stub := filepath.Join(t.TempDir(), "9router-go")
@@ -880,5 +870,48 @@ func TestCheckUpdate_ManifestWithoutDigestServesAsFallbackWhenGitHubFails(t *tes
 	}
 	if cached := GetCachedInfo(); cached == nil || cached.LatestVersion != "1.9.7" {
 		t.Errorf("cached info = %+v, want LatestVersion 1.9.7", cached)
+	}
+}
+
+func TestRecoverInterruptedSwap_RestoresBinaryAfterCrash(t *testing.T) {
+	stub := stubRunningBinary(t, []byte("GOOD_RUNNING_BINARY"))
+	if err := os.Rename(stub, stub+".old"); err != nil {
+		t.Fatalf("move stub aside to simulate the crash: %v", err)
+	}
+	if err := os.WriteFile(stub+".new", []byte("STALE_STAGED_IMAGE"), 0o755); err != nil {
+		t.Fatalf("write stale staged image: %v", err)
+	}
+
+	RecoverInterruptedSwap()
+
+	got, err := os.ReadFile(stub)
+	if err != nil {
+		t.Fatalf("read restored binary: %v", err)
+	}
+	if string(got) != "GOOD_RUNNING_BINARY" {
+		t.Errorf("binary at exec path = %q, want restored image", got)
+	}
+	if _, err := os.Stat(stub + ".old"); !os.IsNotExist(err) {
+		t.Errorf("exec path + .old still present after recovery (stat err %v)", err)
+	}
+	if _, err := os.Stat(stub + ".new"); !os.IsNotExist(err) {
+		t.Errorf("stale exec path + .new still present after recovery (stat err %v)", err)
+	}
+}
+
+func TestRecoverInterruptedSwap_NoOpWhenBinaryPresent(t *testing.T) {
+	stub := stubRunningBinary(t, []byte("CURRENT_RUNNING_BINARY"))
+	if err := os.WriteFile(stub+".old", []byte("OLD_BACKUP"), 0o755); err != nil {
+		t.Fatalf("write leftover backup: %v", err)
+	}
+
+	RecoverInterruptedSwap()
+
+	got, err := os.ReadFile(stub)
+	if err != nil {
+		t.Fatalf("read binary: %v", err)
+	}
+	if string(got) != "CURRENT_RUNNING_BINARY" {
+		t.Errorf("binary at exec path = %q, want it left untouched", got)
 	}
 }

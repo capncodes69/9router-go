@@ -123,6 +123,15 @@ type Tracker struct {
 	ringInitialized   bool
 	subscribers       map[chan []byte]struct{}
 	broadcastDebounce *time.Timer
+	// connNames* caches the connection-ID → display-name map (issue #2853):
+	// the provider-connections read is a full-table query that used to run
+	// under t.mu.RLock on every 50ms debounce tick. It now runs outside the
+	// tracker lock and is re-read at most once per connNamesTTL, mirroring
+	// webhook's settings cache.
+	connNamesMu     sync.Mutex
+	connNamesCached map[string]string
+	connNamesRepo   *db.Repo
+	connNamesReadAt time.Time
 	// breakerStatus is the hook that fills StreamPayload.Breakers. It is set
 	// by the wiring layer at boot, because the resilience package must not be
 	// imported here (see StreamPayload.Breakers). Nil means no resilience
@@ -152,23 +161,15 @@ func NewTracker() *Tracker {
 	}
 }
 
-// pendingNames are the names behind one in-flight request: what the client
-// asked for, and the combo that served it when one did.
 type pendingNames struct {
 	Requested string
 	Combo     string
 }
 
-// TrackPending updates the in-flight count for a given model, provider, and connection.
 func (t *Tracker) TrackPending(model, provider, connectionID string, started bool, isError bool) {
 	t.TrackPendingRequested("", "", model, provider, connectionID, started, isError)
 }
 
-// TrackPendingRequested additionally records the names the client asked for and
-// the combo that served it. A combo request asks for the combo and is served by
-// a member, so both names describe one in-flight request: they share the same
-// counter and key, and they ride along for as long as that counter is above
-// zero.
 func (t *Tracker) TrackPendingRequested(requested, combo, model, provider, connectionID string, started bool, isError bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -233,20 +234,12 @@ func (t *Tracker) TrackPendingRequested(requested, combo, model, provider, conne
 	t.scheduleBroadcastLocked(nil)
 }
 
-// SetBreakerStatus registers the hook that fills StreamPayload.Breakers on
-// every broadcast. It is called once at boot by the wiring layer that owns the
-// resilience controller.
-//
-// The hook runs while the tracker's read lock is held, so it must not call
-// back into the tracker. Reading the breaker registry takes its own lock and
-// releases it, which satisfies that.
 func (t *Tracker) SetBreakerStatus(fn func() []BreakerSnapshot) {
 	t.mu.Lock()
 	t.breakerStatus = fn
 	t.mu.Unlock()
 }
 
-// PushRecent adds a completed request to the ring buffer and notifies subscribers.
 func (t *Tracker) PushRecent(req RecentRequest, repo *db.Repo) {
 	t.ensureRingInitialized(repo)
 
@@ -267,7 +260,6 @@ func (t *Tracker) PushRecent(req RecentRequest, repo *db.Repo) {
 	t.scheduleBroadcastLocked(repo)
 }
 
-// GetRecent returns a copy of the in-memory recent requests ring buffer.
 func (t *Tracker) GetRecent() []RecentRequest {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -276,7 +268,6 @@ func (t *Tracker) GetRecent() []RecentRequest {
 	return res
 }
 
-// ensureRingInitialized seeds the in-memory ring from DB history once under a write lock.
 func (t *Tracker) ensureRingInitialized(repo *db.Repo) {
 	if repo == nil {
 		return
@@ -311,32 +302,57 @@ func (t *Tracker) ensureRingInitialized(repo *db.Repo) {
 	}
 }
 
-// GetActiveState computes the current active state for SSE streaming.
 func (t *Tracker) GetActiveState(repo *db.Repo) StreamPayload {
 	t.ensureRingInitialized(repo)
+	// The connections read runs BEFORE the lock: under RLock it stalled every
+	// counter writer for a full-table query per tick (issue #2853).
+	connMap := t.connNames(repo)
 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
-	return t.buildPayloadLocked(repo)
+	return t.buildPayloadLocked(connMap)
 }
 
-func (t *Tracker) buildPayloadLocked(repo *db.Repo) StreamPayload {
-	// Build connection name map
-	connMap := make(map[string]string)
-	if repo != nil {
-		if conns, err := repo.GetProviderConnections("", true); err == nil {
-			for _, c := range conns {
-				name := c.ID
-				if c.Name != nil && *c.Name != "" {
-					name = *c.Name
-				} else if c.Email != nil && *c.Email != "" {
-					name = *c.Email
-				}
-				connMap[c.ID] = name
+var connNamesTTL = 30 * time.Second
+
+var connNamesRead = func(repo *db.Repo) map[string]string {
+	names := make(map[string]string)
+	if conns, err := repo.GetProviderConnections("", true); err == nil {
+		for _, c := range conns {
+			name := c.ID
+			if c.Name != nil && *c.Name != "" {
+				name = *c.Name
+			} else if c.Email != nil && *c.Email != "" {
+				name = *c.Email
 			}
+			names[c.ID] = name
 		}
 	}
+	return names
+}
+
+func (t *Tracker) connNames(repo *db.Repo) map[string]string {
+	t.connNamesMu.Lock()
+	defer t.connNamesMu.Unlock()
+	if repo == nil {
+		return t.connNamesCached
+	}
+	if t.connNamesCached == nil || t.connNamesRepo != repo || time.Since(t.connNamesReadAt) >= connNamesTTL {
+		t.connNamesCached = connNamesRead(repo)
+		t.connNamesRepo = repo
+		t.connNamesReadAt = time.Now()
+	}
+	return t.connNamesCached
+}
+
+func (t *Tracker) InvalidateConnNames() {
+	t.connNamesMu.Lock()
+	t.connNamesCached = nil
+	t.connNamesMu.Unlock()
+}
+
+func (t *Tracker) buildPayloadLocked(connMap map[string]string) StreamPayload {
 	var active []ActiveRequest
 	accountCountedModels := make(map[string]int)
 	for connID, models := range t.byAccount {
@@ -439,8 +455,6 @@ func (t *Tracker) buildPayloadLocked(repo *db.Repo) StreamPayload {
 	}
 }
 
-// recentFromHistoryRow maps a persisted usageHistory row onto the stream shape
-// so ring seeding and live pushes render identically.
 func recentFromHistoryRow(rh db.UsageHistoryRow) RecentRequest {
 	promptTok, complTok := translator.ResolveTokensCounts([]byte(rh.Tokens), rh.PromptTokens, rh.CompletionTokens)
 	cached := translator.CachedTokensFromJSON([]byte(rh.Tokens))
@@ -469,7 +483,6 @@ func parseModelKey(key string) (model, provider string) {
 	return key, "unknown"
 }
 
-// Subscribe registers a channel to receive encoded SSE payload events.
 func (t *Tracker) Subscribe() (chan []byte, func()) {
 	ch := make(chan []byte, 16)
 	t.mu.Lock()
@@ -493,10 +506,13 @@ func (t *Tracker) scheduleBroadcastLocked(repo *db.Repo) {
 
 	t.broadcastDebounce = time.AfterFunc(50*time.Millisecond, func() {
 		t.ensureRingInitialized(repo)
+		// Same rule as GetActiveState: the connections read stays outside the
+		// tracker lock (issue #2853).
+		connMap := t.connNames(repo)
 		t.mu.RLock()
 		defer t.mu.RUnlock()
 
-		payload := t.buildPayloadLocked(repo)
+		payload := t.buildPayloadLocked(connMap)
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return

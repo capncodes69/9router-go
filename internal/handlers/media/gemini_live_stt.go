@@ -11,6 +11,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -44,8 +45,6 @@ const (
 	geminiLivePCMMime    = "audio/pcm;rate=16000"
 )
 
-// liveSTTError carries the HTTP status so the caller shapes the same error
-// envelope the other STT transports produce.
 type liveSTTError struct {
 	message string
 	status  int
@@ -57,14 +56,11 @@ func liveErrf(status int, format string, args ...any) *liveSTTError {
 	return &liveSTTError{message: fmt.Sprintf(format, args...), status: status}
 }
 
-// liveSTTResult is the transcript plus the raw per-frame deltas, so verbose_json
-// segments can be shaped without fabricating timestamps the frames never carry.
 type liveSTTResult struct {
 	text   string
 	chunks []string
 }
 
-// liveServerContent is the part of a server frame this transport reads.
 type liveServerContent struct {
 	SetupComplete      bool `json:"setupComplete"`
 	TurnComplete       bool `json:"turnComplete"`
@@ -83,8 +79,6 @@ type liveFrame struct {
 	ServerContent *liveServerContent `json:"serverContent"`
 }
 
-// liveSTTSession owns one transcription call on a single socket: a fresh
-// socket is a fresh session, so goAway byte-offset resume is dropped.
 type liveSTTSession struct {
 	wsURL     string
 	model     string
@@ -95,24 +89,16 @@ type liveSTTSession struct {
 	setupDone bool
 }
 
-// transcribeGeminiLive streams one audio file through the Live bidirectional
-// socket and returns the accumulated transcript. Containers are decoded to
-// 16 kHz PCM16 up front; raw 16 kHz PCM uploads skip ffmpeg.
-func transcribeGeminiLive(ctx context.Context, baseURL, model, token string, audio []byte, mimeType string, form map[string]string) (*liveSTTResult, error) {
-	if len(audio) == 0 {
+var geminiLiveBase = geminiLiveRESTBase
+
+var geminiLiveDecodeAudio = decodePCMAudio
+
+func transcribeGeminiLive(ctx context.Context, baseURL, model, token string, pcm []byte, form map[string]string) (*liveSTTResult, error) {
+	if len(pcm) == 0 {
 		return nil, liveErrf(http.StatusBadRequest, "Empty audio file")
 	}
-	rawPCM := strings.ReplaceAll(strings.ToLower(mimeType), " ", "") == geminiLivePCMMime
-	if rawPCM {
-		if len(audio)%2 != 0 || len(audio) > codexMaxAudioSeconds*geminiLiveSampleRate*2 {
-			return nil, liveErrf(http.StatusBadRequest, "Invalid PCM audio length")
-		}
-	} else {
-		decoded, err := decodePCMAudio(ctx, audio, geminiLiveSampleRate)
-		if err != nil {
-			return nil, err
-		}
-		audio = decoded
+	if len(pcm)%2 != 0 || len(pcm) > codexMaxAudioSeconds*geminiLiveSampleRate*2 {
+		return nil, liveErrf(http.StatusBadRequest, "Invalid PCM audio length")
 	}
 
 	wsURL, err := toLiveWSURL(baseURL, token)
@@ -122,7 +108,7 @@ func transcribeGeminiLive(ctx context.Context, baseURL, model, token string, aud
 	session := &liveSTTSession{
 		wsURL:  wsURL,
 		model:  model,
-		audio:  audio,
+		audio:  pcm,
 		system: liveSystemInstruction(form),
 		form:   form,
 		dialer: websocket.DefaultDialer,
@@ -146,8 +132,6 @@ func (s *liveSTTSession) run(ctx context.Context) (*liveSTTResult, error) {
 	return result, s.converse(ctx, socket, result)
 }
 
-// converse drives the single socket: setup → wait for the top-level
-// setupComplete ack → stream PCM audio + audioStreamEnd → turnComplete.
 func (s *liveSTTSession) converse(ctx context.Context, socket *websocket.Conn, result *liveSTTResult) error {
 	setup := map[string]any{
 		"model": "models/" + s.model,
@@ -161,8 +145,9 @@ func (s *liveSTTSession) converse(ctx context.Context, socket *websocket.Conn, r
 			"parts": []any{map[string]any{"text": s.system}},
 		}
 	}
+	_ = socket.SetWriteDeadline(time.Now().Add(s.nextTimeout()))
 	if err := socket.WriteJSON(map[string]any{"setup": setup}); err != nil {
-		return liveErrf(http.StatusBadGateway, "Gemini Live socket closed while sending setup")
+		return liveWriteError(err, "Gemini Live socket closed while sending setup")
 	}
 	for {
 		if err := socket.SetReadDeadline(time.Now().Add(s.nextTimeout())); err != nil {
@@ -213,8 +198,6 @@ func (s *liveSTTSession) converse(ctx context.Context, socket *websocket.Conn, r
 	}
 }
 
-// transcriptionOnly: gemini-3.5-transcribe-live answers TEXT and takes no
-// system instruction; conversational live models keep AUDIO plus the prompt.
 func (s *liveSTTSession) transcriptionOnly() bool {
 	return strings.HasPrefix(s.model, "gemini-3.5-transcribe-live")
 }
@@ -226,8 +209,6 @@ func (s *liveSTTSession) responseModality() string {
 	return "AUDIO"
 }
 
-// nextTimeout is the read deadline for the next frame: the setup budget before
-// setupComplete, the turn budget after audio has been streamed.
 func (s *liveSTTSession) nextTimeout() time.Duration {
 	if s.setupDone {
 		return liveTimeoutField(s.form, "turn_timeout_ms", geminiLiveTurnTimeout)
@@ -235,8 +216,6 @@ func (s *liveSTTSession) nextTimeout() time.Duration {
 	return liveTimeoutField(s.form, "setup_timeout_ms", geminiLiveSetupTimeout)
 }
 
-// streamAudio sends the whole buffer as realtimeInput.audio PCM chunks and
-// closes the stream with audioStreamEnd.
 func (s *liveSTTSession) streamAudio(socket *websocket.Conn) error {
 	for off := 0; off < len(s.audio); off += geminiLiveChunkBytes {
 		end := min(off+geminiLiveChunkBytes, len(s.audio))
@@ -248,21 +227,28 @@ func (s *liveSTTSession) streamAudio(socket *websocket.Conn) error {
 				},
 			},
 		}
+		_ = socket.SetWriteDeadline(time.Now().Add(s.nextTimeout()))
 		if err := socket.WriteJSON(frame); err != nil {
-			return liveErrf(http.StatusBadGateway, "Gemini Live socket closed while streaming audio")
+			return liveWriteError(err, "Gemini Live socket closed while streaming audio")
 		}
 	}
+	_ = socket.SetWriteDeadline(time.Now().Add(s.nextTimeout()))
 	if err := socket.WriteJSON(map[string]any{
 		"realtimeInput": map[string]any{"audioStreamEnd": true},
 	}); err != nil {
-		return liveErrf(http.StatusBadGateway, "Gemini Live socket closed before audio ended")
+		return liveWriteError(err, "Gemini Live socket closed before audio ended")
 	}
 	return nil
 }
 
-// liveTranscriptionDelta returns the non-blank transcription delta. A
-// padding-only frame carries no transcript and must not make an empty run look
-// like a partial success on close.
+func liveWriteError(err error, message string) *liveSTTError {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return liveErrf(http.StatusGatewayTimeout, "Gemini Live write timed out: %s", message)
+	}
+	return liveErrf(http.StatusBadGateway, "%s", message)
+}
+
 func liveTranscriptionDelta(frame liveFrame) string {
 	if frame.ServerContent == nil || frame.ServerContent.InputTranscription == nil {
 		return ""
@@ -274,9 +260,6 @@ func liveTranscriptionDelta(frame liveFrame) string {
 	return delta
 }
 
-// liveSystemInstruction picks the text the recogniser is primed with.
-// `system_instruction` (a registry param) replaces the built-in directive
-// wholesale; `prompt` and `language` only shape the default.
 func liveSystemInstruction(form map[string]string) string {
 	if override := strings.TrimSpace(form["system_instruction"]); override != "" {
 		return override
@@ -307,9 +290,6 @@ func liveTimeoutField(form map[string]string, key string, fallback time.Duration
 	return d
 }
 
-// toLiveWSURL turns a REST base (https://host/v1beta/models) into Google's
-// documented Live WebSocket endpoint
-// (wss://host/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent).
 func toLiveWSURL(baseURL, token string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -328,10 +308,6 @@ func toLiveWSURL(baseURL, token string) (string, error) {
 	return u.String(), nil
 }
 
-// parseLiveSTTForm pulls the multipart fields this transport reads out of a
-// transcription request, plus the declared audio content type. The form
-// pass-through every transport already gets carries the registry params, so no
-// engine change is needed to reach this leaf.
 func parseLiveSTTForm(body []byte, contentType string) (audio []byte, contentTypeOfAudio, model string, form map[string]string, err error) {
 	form = map[string]string{}
 	_, params, err := mime.ParseMediaType(contentType)
@@ -361,8 +337,6 @@ func parseLiveSTTForm(body []byte, contentType string) (audio []byte, contentTyp
 	return audio, contentTypeOfAudio, model, form, nil
 }
 
-// logLiveSTTTraffic keeps the operator able to tell a transport failure from a
-// model failure: both arrive as one error string otherwise.
 func logLiveSTTTraffic(provider, model string, err error) {
 	log.Warn("media", "gemini live stt failed", "provider", provider, "model", model, "error", err)
 }
@@ -374,9 +348,6 @@ func logLiveSTTTraffic(provider, model string, err error) {
 // (open-sse/providers/registry/gemini.js sttConfig.baseUrl.)
 const geminiLiveRESTBase = "https://generativelanguage.googleapis.com/v1beta/models"
 
-// handleGeminiLiveSTT transcribes one audio file over the Gemini Live
-// bidirectional socket. Dispatch reaches it on the model's transport marker, not
-// on a hardcoded id, so a new realtime provider extends the engine through data.
 func (h *MediaHandler) handleGeminiLiveSTT(w http.ResponseWriter, r *http.Request, body []byte, modelInfo *chat.ModelInfo) error {
 	audio, audioContentType, model, form, err := parseLiveSTTForm(body, r.Header.Get("Content-Type"))
 	if err != nil {
@@ -391,6 +362,15 @@ func (h *MediaHandler) handleGeminiLiveSTT(w http.ResponseWriter, r *http.Reques
 	mimeType := audioContentType
 	if mimeType == "" {
 		mimeType = "audio/wav"
+	}
+	// The decoded PCM is account-independent: decode exactly once, before the
+	// rotation loop, so N rotated accounts do not spawn N ffmpeg jobs.
+	if strings.ReplaceAll(strings.ToLower(mimeType), " ", "") != geminiLivePCMMime {
+		decoded, err := geminiLiveDecodeAudio(r.Context(), audio, geminiLiveSampleRate)
+		if err != nil {
+			return err
+		}
+		audio = decoded
 	}
 
 	pinned := modelInfo.ConnectionID
@@ -413,7 +393,7 @@ func (h *MediaHandler) handleGeminiLiveSTT(w http.ResponseWriter, r *http.Reques
 			return fmt.Errorf("no API key found for %s connection %s", modelInfo.Provider, conn.ID)
 		}
 
-		result, transcribeErr := transcribeGeminiLive(r.Context(), geminiLiveRESTBase, model, apiKey, audio, mimeType, form)
+		result, transcribeErr := transcribeGeminiLive(r.Context(), geminiLiveBase, model, apiKey, audio, form)
 		if transcribeErr == nil {
 			return writeLiveSTTResult(w, result, form["response_format"])
 		}
@@ -426,11 +406,6 @@ func (h *MediaHandler) handleGeminiLiveSTT(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-// writeLiveSTTResult shapes the response with the same envelope the
-// OpenAI-compatible transport uses: {text} by default, and for verbose_json a
-// segments list built from the Live API's incremental deltas. Those frames carry
-// no timestamps, so segments expose {id,text} only — start/end/duration are
-// deliberately absent rather than fabricated as zeros.
 func writeLiveSTTResult(w http.ResponseWriter, result *liveSTTResult, responseFormat string) error {
 	payload := map[string]any{"text": result.text}
 	if strings.EqualFold(strings.TrimSpace(responseFormat), "verbose_json") {
@@ -450,8 +425,6 @@ func writeLiveSTTResult(w http.ResponseWriter, result *liveSTTResult, responseFo
 	return nil
 }
 
-// isTranscriptionEndpoint reports whether an endpoint is one of the two
-// spellings the STT handlers are mounted on.
 func isTranscriptionEndpoint(endpoint string) bool {
 	return endpoint == "/v1/audio/transcriptions" || endpoint == "/audio/transcriptions"
 }

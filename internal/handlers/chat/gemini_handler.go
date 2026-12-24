@@ -16,16 +16,10 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
+	"9router/proxy/internal/proxy/oauth"
 	"9router/proxy/internal/translator"
 )
 
-// antigravityConnData resolves a connection's data blob for the Antigravity
-// onboarding path. The chat lane knows only the connection id, but the
-// discovery RPCs must be sent as the client that connection signed in as — see
-// antigravityProjectUserAgent for why the identity changes the answer.
-//
-// A nil result is safe: the caller falls back to the CLI profile, which is the
-// identity that keeps working for the Gemini 4 Argon tiers.
 func (h *ChatHandler) antigravityConnData(connectionID string) *shared.ConnectionData {
 	if connectionID == "" || h.Repo == nil {
 		return nil
@@ -41,14 +35,8 @@ func (h *ChatHandler) antigravityConnData(connectionID string) *shared.Connectio
 	return &cd
 }
 
-// maxLongDecodeHops is the maximum number of continuation hops for long
-// decode responses (finishReason CONTINUATION with a continuationToken).
-// Hydrogen (Gemini 4) models can produce ~1M output tokens; each hop
-// continues from the last token until the response is complete or the
-// hop limit is reached.
 const maxLongDecodeHops = 16
 
-// forwardGeminiNativeRequest handles forwarding for gemini-native providers (antigravity).
 func (h *ChatHandler) forwardGeminiNativeRequest(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -244,11 +232,11 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 	return h.handleGeminiNonStream(ctx, w, resp.Body, translateResponse, metrics)
 }
 
-// StoreAntigravityProjectID persists a discovered Antigravity project ID on the
-// connection so later requests skip the onboarding RPCs entirely.
 func (h *ChatHandler) StoreAntigravityProjectID(connectionID, pid string) {
 	h.storeAntigravityProjectID(connectionID, pid)
 }
+
+var storeProjectIDAfterGet func()
 
 func (h *ChatHandler) storeAntigravityProjectID(connectionID, pid string) {
 	if connectionID == "" || pid == "" || h.Repo == nil {
@@ -259,20 +247,29 @@ func (h *ChatHandler) storeAntigravityProjectID(connectionID, pid string) {
 			return
 		}
 		ctx := context.Background()
-		existing, _ := h.Repo.GetProviderConnectionByID(connectionID)
-		if existing == nil {
-			return
-		}
-		dataMap := map[string]any{}
-		if jerr := json.Unmarshal([]byte(existing.Data), &dataMap); jerr != nil {
-			dataMap = map[string]any{}
-		}
-		dataMap["projectId"] = pid
-		raw, _ := json.Marshal(dataMap)
-		name := ""
-		if existing.Name != nil {
-			name = *existing.Name
-		}
-		_ = h.Repo.ReplaceProviderConnectionPayload(ctx, connectionID, name, string(raw))
+		// Merge under the per-connection refresh lock: this replaces the whole
+		// Data blob, so a refresh landing between the read and the write would
+		// be reverted to the pre-rotation token.
+		_ = oauth.WithRefreshLock(connectionID, func() error {
+			existing, _ := h.Repo.GetProviderConnectionByID(connectionID)
+			if storeProjectIDAfterGet != nil {
+				storeProjectIDAfterGet()
+			}
+			if existing == nil {
+				return nil
+			}
+			dataMap := map[string]any{}
+			if jerr := json.Unmarshal([]byte(existing.Data), &dataMap); jerr != nil {
+				dataMap = map[string]any{}
+			}
+			dataMap["projectId"] = pid
+			raw, _ := json.Marshal(dataMap)
+			name := ""
+			if existing.Name != nil {
+				name = *existing.Name
+			}
+			_ = h.Repo.ReplaceProviderConnectionPayload(ctx, connectionID, name, string(raw))
+			return nil
+		})
 	}()
 }

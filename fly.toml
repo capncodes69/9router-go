@@ -1,0 +1,38 @@
+# Separate Go gateway; does not replace the existing 9capncode application.
+app = "9capn-go"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[processes]
+  app = "serve"
+
+[env]
+  PORT = "20130"
+  DATA_DIR = "/app/data"
+  STRICT_SSL = "true"
+  ALLOW_PRIVATE_NETWORKING = "false"
+
+[http_service]
+  internal_port = 20130
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "30s"
+    interval = "30s"
+    timeout = "10s"
+    method = "GET"
+    path = "/api/health"
+
+[[vm]]
+  memory = "1024mb"
+  cpu_kind = "shared"
+  cpus = 1
+
+[[mounts]]
+  source = "capngo_data"
+  destination = "/app/data"

@@ -81,15 +81,17 @@ func IsEdgeRelayURL(rawURL string) bool {
 
 var proxyPoolCache sync.Map // map[string]*ProxyPool
 
-// invalidateActivePoolIDs drops this Repo's rotation candidate cache. It
-// stores a typed nil pointer rather than a nil slice: a nil slice asserts to
-// []string successfully, which would leave the cache permanently empty.
 func (r *Repo) invalidateActivePoolIDs() {
 	r.activePoolIDs.Store((*[]string)(nil))
 }
 
-// GetProxyPool reads a proxy pool from the proxyPools table.
 func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
+	if cached, ok := proxyPoolCache.Load(poolID); ok {
+		if pool, ok := cached.(*ProxyPool); ok {
+			return pool, nil
+		}
+	}
+
 	var data string
 	var isActive any
 	err := r.db.QueryRow(
@@ -148,11 +150,6 @@ func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
 		pool.Strategy = "round-robin"
 	}
 
-	if cached, ok := proxyPoolCache.Load(poolID); ok {
-		if pool, ok := cached.(*ProxyPool); ok {
-			return pool, nil
-		}
-	}
 	// Store the freshly-read pool. If another goroutine won the race, return
 	// its value instead of overwriting — never mutate a value in the cache,
 	// since concurrent readers use it lock-free via NextURL.
@@ -163,7 +160,6 @@ func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
 	return pool, nil
 }
 
-// NextURL returns the next proxy URL using round-robin selection.
 func (p *ProxyPool) NextURL() string {
 	if len(p.URLs) == 0 {
 		return ""
@@ -188,8 +184,6 @@ type ProxyPoolData struct {
 	IsActive *bool `json:"-"`
 }
 
-// InsertProxyPool inserts a new proxy pool row and returns the pool object in
-// the same shape as the dashboard's createProxyPool result.
 func (r *Repo) InsertProxyPool(d ProxyPoolData) (map[string]any, error) {
 	id := randomID()
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -225,7 +219,6 @@ func (r *Repo) InsertProxyPool(d ProxyPoolData) (map[string]any, error) {
 	}, nil
 }
 
-// randomID returns a random hex id (uuid-shaped, like the dashboard's uuidv4).
 func randomID() string {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
@@ -234,13 +227,6 @@ func randomID() string {
 	return fmt.Sprintf("%x", b)
 }
 
-// ListProxyPools returns all proxy pools with their data unpacked.
-//
-// testStatus is nullable in the shared schema and this database is written by
-// both dashboards, so a pool row can legitimately carry NULL there. Scanning it
-// as a plain string would fail the whole read and blank the tab over one pool
-// that has simply never been probed; the missing value reads as "" here. Any
-// other scan failure still aborts: that is a broken read, not an absent value.
 func (r *Repo) ListProxyPools() ([]map[string]any, error) {
 	rows, err := r.db.Query(`SELECT id, isActive, testStatus, data, createdAt, updatedAt FROM proxyPools ORDER BY createdAt DESC`)
 	if err != nil {
@@ -287,15 +273,6 @@ func (r *Repo) ListProxyPools() ([]map[string]any, error) {
 	return list, nil
 }
 
-// ActivePoolIDs returns the ids of every active pool that carries a URL, in
-// creation order. Proxy rotation picks from this list, so it is cached: the
-// list is read on the forwarding hot path and changes only when a pool is
-// written. Every mutation below drops the cache, so a stale entry cannot
-// outlive a change to the pool table.
-//
-// The cache is per-Repo rather than package state because the answer belongs
-// to one database: two Repos over different handles would otherwise read each
-// other's pools.
 func (r *Repo) ActivePoolIDs() []string {
 	// A cached-but-nil pointer means invalidated: dereferencing it would panic,
 	// so both the empty list and the miss fall through to a fresh read.
@@ -307,9 +284,6 @@ func (r *Repo) ActivePoolIDs() []string {
 	return ids
 }
 
-// queryActivePoolIDs reads the candidate list straight from the table. The
-// filter runs in SQL and the payload decodes into a typed struct, so a database
-// holding many pools does not pay for rows rotation can never pick.
 func (r *Repo) queryActivePoolIDs() []string {
 	rows, err := r.db.QueryContext(context.Background(), `SELECT id, data FROM proxyPools WHERE isActive = TRUE ORDER BY createdAt`)
 	if err != nil {
@@ -340,9 +314,6 @@ func (r *Repo) queryActivePoolIDs() []string {
 	return ids
 }
 
-// poolPayloadHasURL reports whether a pool carries at least one URL. A pool
-// without one cannot serve a request, so rotation must not select it — that
-// would hand a share of the traffic to a pool the resolver then refuses.
 func poolPayloadHasURL(proxyURL string, urls []string) bool {
 	if strings.TrimSpace(proxyURL) != "" {
 		return true
@@ -368,7 +339,6 @@ func IsProxyPoolRotation(s string) bool {
 	return false
 }
 
-// DeleteProxyPool removes a proxy pool by id.
 func (r *Repo) DeleteProxyPool(id string) error {
 	_, err := r.db.Exec(`DELETE FROM proxyPools WHERE id = ?`, id)
 	proxyPoolCache.Delete(id)
@@ -376,74 +346,129 @@ func (r *Repo) DeleteProxyPool(id string) error {
 	return err
 }
 
-// UpdateProxyPool updates a proxy pool's data, isActive, and testStatus.
-func (r *Repo) UpdateProxyPool(id string, updates map[string]any) error {
-	var dataStr string
-	var isActive any
-	var testStatus string
-	err := r.db.QueryRow(`SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`, id).Scan(&dataStr, &isActive, &testStatus)
+var proxyPoolWriteMu sync.Mutex
+
+type poolRowExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type proxyPoolRowState struct {
+	isActiveInt int
+	testStatus  string
+}
+
+func (r *Repo) updateProxyPoolRow(id string, updates func(data map[string]any, row *proxyPoolRowState)) error {
+	proxyPoolWriteMu.Lock()
+	defer proxyPoolWriteMu.Unlock()
+
+	ctx := context.Background()
+	if engineOf(r.db) == EnginePostgres {
+		tx, err := r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("update proxy pool %s: begin: %w", id, err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := mergeProxyPoolRow(ctx, tx, proxyPoolRowSelect+" FOR UPDATE", id, updates); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("update proxy pool %s: commit: %w", id, err)
+		}
+		return nil
+	}
+
+	conn, err := r.db.Conn(ctx)
 	if err != nil {
+		return fmt.Errorf("update proxy pool %s: acquire connection: %w", id, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("update proxy pool %s: begin: %w", id, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := mergeProxyPoolRow(ctx, conn, proxyPoolRowSelect, id, updates); err != nil {
 		return err
 	}
-	isActiveInt := scanBoolAsInt(isActive)
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("update proxy pool %s: commit: %w", id, err)
+	}
+	committed = true
+	return nil
+}
+
+const proxyPoolRowSelect = `SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`
+
+func mergeProxyPoolRow(ctx context.Context, ex poolRowExecutor, selectSQL, id string, updates func(data map[string]any, row *proxyPoolRowState)) error {
+	var row proxyPoolRowState
+	var dataStr string
+	var isActive any
+	if err := ex.QueryRowContext(ctx, selectSQL, id).Scan(&dataStr, &isActive, &row.testStatus); err != nil {
+		return fmt.Errorf("read proxy pool %s: %w", id, err)
+	}
+	row.isActiveInt = scanBoolAsInt(isActive)
 	var existing map[string]any
-	_ = json.Unmarshal([]byte(dataStr), &existing)
+	if err := json.Unmarshal([]byte(dataStr), &existing); err != nil {
+		return fmt.Errorf("parse pool %s data: %w", id, err)
+	}
 	if existing == nil {
 		existing = make(map[string]any)
 	}
-	for k, v := range updates {
-		if k == "isActive" {
-			if b, ok := v.(bool); ok {
-				if b {
-					isActiveInt = 1
-				} else {
-					isActiveInt = 0
-				}
-			}
-		} else if k == "testStatus" {
-			if s, ok := v.(string); ok {
-				testStatus = s
-			}
-		} else if k != "id" && k != "createdAt" && k != "updatedAt" {
-			existing[k] = v
-		}
+	updates(existing, &row)
+	dataBytes, err := json.Marshal(existing)
+	if err != nil {
+		return fmt.Errorf("marshal pool %s data: %w", id, err)
 	}
-	updatedBytes, _ := json.Marshal(existing)
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = r.db.Exec(`UPDATE proxyPools SET data = ?, isActive = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
-		string(updatedBytes), isActiveInt != 0, testStatus, now, id)
+	if _, err := ex.ExecContext(ctx,
+		`UPDATE proxyPools SET data = ?, isActive = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
+		string(dataBytes), row.isActiveInt != 0, row.testStatus, now, id,
+	); err != nil {
+		return fmt.Errorf("write proxy pool %s: %w", id, err)
+	}
+	return nil
+}
+
+func (r *Repo) UpdateProxyPool(id string, updates map[string]any) error {
+	err := r.updateProxyPoolRow(id, func(existing map[string]any, row *proxyPoolRowState) {
+		for k, v := range updates {
+			if k == "isActive" {
+				if b, ok := v.(bool); ok {
+					if b {
+						row.isActiveInt = 1
+					} else {
+						row.isActiveInt = 0
+					}
+				}
+			} else if k == "testStatus" {
+				if s, ok := v.(string); ok {
+					row.testStatus = s
+				}
+			} else if k != "id" && k != "createdAt" && k != "updatedAt" {
+				existing[k] = v
+			}
+		}
+	})
 	proxyPoolCache.Delete(id)
 	r.invalidateActivePoolIDs()
 	return err
 }
 
-// SetProxyPoolStatus updates only testStatus and lastTestedAt on a pool.
 func (r *Repo) SetProxyPoolStatus(id string, status string, latencyMs int64) error {
-	var dataStr string
-	var isActive any
-	var currentStatus string
-	err := r.db.QueryRow(`SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`, id).Scan(&dataStr, &isActive, &currentStatus)
-	if err != nil {
-		return err
-	}
-	_ = isActive
-	var existing map[string]any
-	_ = json.Unmarshal([]byte(dataStr), &existing)
-	if existing == nil {
-		existing = make(map[string]any)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	existing["lastTestedAt"] = now
-	existing["latency"] = latencyMs
-	updatedBytes, _ := json.Marshal(existing)
-	_, err = r.db.Exec(`UPDATE proxyPools SET data = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
-		string(updatedBytes), status, now, id)
+	err := r.updateProxyPoolRow(id, func(existing map[string]any, row *proxyPoolRowState) {
+		existing["lastTestedAt"] = time.Now().UTC().Format(time.RFC3339)
+		existing["latency"] = latencyMs
+		row.testStatus = status
+	})
 	proxyPoolCache.Delete(id)
 	return err
 }
 
-// scanBoolAsInt normalizes an isActive column scanned through any: SQLite
-// returns int64, PostgreSQL returns bool, both map to 0/1 for legacy callers.
 func scanBoolAsInt(v any) int {
 	switch n := v.(type) {
 	case bool:

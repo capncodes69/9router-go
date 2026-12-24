@@ -35,14 +35,6 @@ func NewTokenSaverConfig(rtk, caveman, ponytail bool) *TokenSaverConfig {
 	return shared.NewTokenSaverConfig(rtk, caveman, ponytail)
 }
 
-// SetupRoutes mounts all domain handlers on the provided router. It returns the
-// engine's chat handler, which owns the semantic cache the engine actually
-// reads and writes. The caller must pass that same handler to
-// SetupDashboardRoutes: a second NewChatHandler builds a second
-// PersistentStore over the same SQLite file with its own in-memory LRU, so the
-// dashboard would report zero entries while the engine served hits, and
-// clearing entries from the dashboard would leave the engine still serving them.
-
 func SetupConsoleLogRoutes(r chi.Router, repo *db.Repo) {
 	r.Group(func(r chi.Router) {
 		r.Use(middleware.RequireConsoleLogAuth(repo))
@@ -405,6 +397,18 @@ func SetupServerRouter(r chi.Router, repo *db.Repo, ts *TokenSaverConfig) *chat.
 		r.Use(middleware.RequireApiKey(repo))
 		r.Use(middleware.RequireRateLimit(rateLimiter, defaults, repo))
 		r.Use(guardrails.Inbound(guardrailStore, guardrailAudit(repo), guardrailSwitch))
+		// Idempotency sits behind auth so the store key can carry the caller's
+		// key id (#2835), and behind the rate limiter and guardrails so a
+		// refused write is never captured as a response to replay. It stays
+		// inside the outer Recoverer, so a panicking write is released and the
+		// next attempt runs fresh instead of inheriting the crash.
+		r.Use(middleware.Idempotency(func() time.Duration {
+			s, err := repo.GetSettings()
+			if err != nil || s == nil || s.IdempotencyWindowMs <= 0 {
+				return middleware.DefaultIdempotencyWindow
+			}
+			return time.Duration(s.IdempotencyWindowMs) * time.Millisecond
+		}))
 		engineChatH = SetupRoutes(r, repo, ts)
 
 		fileH := batches.NewFileHandler(repo)

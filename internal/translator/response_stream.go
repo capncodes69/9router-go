@@ -10,10 +10,6 @@ import (
 	"9router/proxy/internal/log"
 )
 
-// The streaming lane: one OpenAI SSE chunk in, Claude SSE events out, with
-// the per-session state that lets a message open, stream and close across
-// several chunks.
-
 // TranslateOpenAIToClaudeStream converts a single OpenAI SSE chunk JSON payload to Claude SSE format.
 // It keys the per-stream translation state by chunk.ID; callers with concurrent
 // streams should prefer TranslateOpenAIToClaudeStreamSession to scope state per request.
@@ -262,6 +258,18 @@ func TranslateOpenAIToClaudeStreamSession(sessionKey string, openaiChunk []byte)
 		idx := 0
 		if tc.Index != nil {
 			idx = *tc.Index
+		}
+		if tc.ID == "" {
+			// Id-less upstreams (older llama.cpp/new-api) stream only
+			// {index, function:{name}}. Register the block on the first named
+			// delta with a minted id, or the buffered arguments are silently
+			// dropped at finish. Arguments-only deltas for an idx with neither
+			// registration nor name stay dropped.
+			if _, exists := state.ToolCalls[idx]; !exists && tc.Function != nil {
+				if toolName := UncloakToolName(tc.Function.Name, nil); toolName != "" {
+					tc.ID = fmt.Sprintf("call_%s_%d_%d", toolName, time.Now().UnixNano(), idx)
+				}
+			}
 		}
 		if tc.ID != "" {
 			// If we already have this tool idx, don't create a new block — it's a delta for the same tool (e.g. Codex streaming where first chunk has name, second has arguments with same id)

@@ -27,10 +27,6 @@ import (
 	internalproxy "9router/proxy/internal/proxy"
 )
 
-// forwardRequestParams bundles tryForwardWithConnection inputs. Ten positional
-// params (including two adjacent bools) made call sites unreadable and
-// extension error-prone; named fields fix the call sites while the function
-// body intentionally keeps short local aliases.
 type forwardRequestParams struct {
 	Ctx               context.Context
 	W                 http.ResponseWriter
@@ -51,9 +47,6 @@ type forwardRequestParams struct {
 	Endpoint          string
 }
 
-// streamNoteWriter wraps an io.Writer and stamps each non-empty write with the
-// current time via note, so every streamed chunk is timed for gap/rate metrics.
-// A nil note is a no-op.
 type streamNoteWriter struct {
 	w    io.Writer
 	note func(time.Time)
@@ -70,16 +63,6 @@ func (s *streamNoteWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// resolveExecutor returns the executor that owns a provider, falling back to
-// the Responses lane forwarder for a custom openai-compatible node.
-//
-// executorFor is an exact lookup, and a custom node's id is dynamic
-// ("openai-compatible-responses-<suffix>"), so no registered executor can
-// claim it. A node whose stored apiType is "responses" therefore reached the
-// generic chat forwarder, which posts messages[] and nested tools to an
-// endpoint that accepts only input[] and flat tools ("function tool name is
-// required"). The fallback is consulted only when no executor matched, so
-// codex, grok-cli, muse, opencode* and custom-JSON nodes keep their own.
 func resolveExecutor(
 	provider, wireModel string,
 	cfg *providers.ProviderConfig,
@@ -96,6 +79,18 @@ func resolveExecutor(
 		return executor.ForwardCompatibleResponses
 	}
 	return nil
+}
+
+const antigravityTOSSafeBody = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Antigravity account unavailable due to a terms of service violation","details":[{"reason":"TOS_VIOLATION"}]}}`
+
+func redactStructuredTOSError(provider string, err error) error {
+	var ue *upstreamError
+	if provider != "antigravity" || !errors.As(err, &ue) || !providers.IsAntigravityStructuredTOS(ue.StatusCode, ue.Body) {
+		return err
+	}
+	safe := *ue
+	safe.Body = []byte(antigravityTOSSafeBody)
+	return &safe
 }
 
 func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
@@ -1024,6 +1019,12 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 	}
 
+	// Keep the verdict, but discard untrusted fields before diagnostics.
+	// Probes still receive the original body for their existing appeal flow.
+	logErr := redactStructuredTOSError(provider, fwdErr)
+	if !handlerutil.IsProbeContext(ctx) {
+		fwdErr = logErr
+	}
 	latencyMs := time.Since(start).Milliseconds()
 
 	// Lightweight request trace for /debug/traces (provider/model latency).
@@ -1205,7 +1206,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			RTKCategoryCounts:     rtkCategoryCounts,
 		},
 		usage,
-		fwdErr,
+		logErr,
 		latencyMs,
 		body,
 		metrics,
@@ -1217,7 +1218,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}, identity...)...)
 	} else if projectProbeCached(connectionID) {
 		log.Debug("fallback", "upstream skipped (cached no-project)", append([]any{
-			"provider", provider, "model", model, "error", fwdErr,
+			"provider", provider, "model", model, "error", logErr,
 		}, identity...)...)
 	} else if errors.As(fwdErr, &zc) {
 		log.Warn("fallback", "upstream returned zero usable content", append([]any{
@@ -1227,7 +1228,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	} else {
 		log.Warn("fallback", "upstream failed", append([]any{
 			"provider", provider, "model", model,
-			"status", statusCode, "error", fwdErr,
+			"status", statusCode, "error", logErr,
 		}, identity...)...)
 	}
 

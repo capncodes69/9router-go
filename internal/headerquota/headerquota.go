@@ -72,10 +72,6 @@ func (s Snapshot) Fresh(now time.Time) bool {
 	return now.Sub(s.UpdatedAt) < 24*time.Hour
 }
 
-// ctxKey is the context key carrying the connection a forwarded request
-// belongs to, so the capture inside proxy.ForwardOpenAI knows which
-// connection a response's headers describe without a new parameter on
-// every forwarder.
 type ctxKey struct{}
 
 // WithConnectionID stamps the connection id onto ctx. An empty id stamps
@@ -99,13 +95,6 @@ func ConnectionIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// namesFromPSD reads an operator's per-connection override:
-//
-//	"providerSpecificData": {"quotaHeaders": {"limit": "x-quota-limit", ...}}
-//
-// Keys follow the JSON tags on HeaderQuotaNames, with the short field names
-// ("limit", "used", "remaining", "reset") accepted as well so a hand-written
-// blob does not need the long spellings. Unknown keys are ignored.
 func namesFromPSD(psd map[string]any) (HeaderQuotaNames, bool) {
 	if psd == nil {
 		return HeaderQuotaNames{}, false
@@ -247,8 +236,6 @@ func headerNum(h http.Header, name string) (float64, bool) {
 	return f, true
 }
 
-// parseReset accepts the spellings dashboard quota rows already accept:
-// Unix seconds or milliseconds, or an RFC3339 timestamp.
 func parseReset(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -279,10 +266,17 @@ func Capture(connectionID string, h http.Header, names HeaderQuotaNames) {
 	Update(connectionID, h, names)
 }
 
-// store is the process-local snapshot cache, keyed by connection id. It
-// mirrors the codex/antigravity quota caches in internal/handlers/chat:
-// bounded by the connection table, dropped on restart.
 var store = newStore()
+
+const snapshotRetention = 7 * 24 * time.Hour
+
+func pruneStaleLocked(now time.Time) {
+	for id, snap := range store.snapshots {
+		if now.Sub(snap.UpdatedAt) > snapshotRetention {
+			delete(store.snapshots, id)
+		}
+	}
+}
 
 type quotaStore struct {
 	mu        sync.RWMutex
@@ -301,8 +295,9 @@ func Update(connectionID string, h http.Header, names HeaderQuotaNames) (Snapsho
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	prev := store.snapshots[connectionID]
 	now := time.Now().UTC()
+	pruneStaleLocked(now)
+	prev := store.snapshots[connectionID]
 	next, ok := Parse(h, names, prev, now)
 	if !ok {
 		return prev, false

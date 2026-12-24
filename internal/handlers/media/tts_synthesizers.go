@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"9router/proxy/internal/handlers/chat"
 )
 
 var (
@@ -40,7 +42,17 @@ var directHTTPClient = &http.Client{
 	CheckRedirect: checkRedirectPublic,
 }
 
-func doDirectOrClient(ctx context.Context, client *http.Client, req *http.Request) (*http.Response, error) {
+func shouldRetryDirect(connData *chat.ConnectionData) bool {
+	if connData == nil {
+		return true
+	}
+	if connData.ProxyPoolID != "" || connData.ResolvedProxyURL != "" {
+		return false
+	}
+	return !connData.ConnectionProxyEnabled || connData.ConnectionProxyURL == ""
+}
+
+func doDirectOrClient(ctx context.Context, client *http.Client, req *http.Request, allowDirectRetry bool) (*http.Response, error) {
 	if client == nil {
 		return directHTTPClient.Do(req)
 	}
@@ -52,7 +64,7 @@ func doDirectOrClient(ctx context.Context, client *http.Client, req *http.Reques
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
-		if ctx.Err() != nil || client == directHTTPClient {
+		if ctx.Err() != nil || client == directHTTPClient || !allowDirectRetry {
 			return nil, err
 		}
 		reqClone := req.Clone(ctx)
@@ -86,7 +98,7 @@ func getBingToken(ctx context.Context, client *http.Client) (string, string, str
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
-	resp, err := doDirectOrClient(ctx, client, req)
+	resp, err := doDirectOrClient(ctx, client, req, true)
 	if err != nil {
 		return "", "", "", fmt.Errorf("fetch bing translator: %w", err)
 	}
@@ -162,7 +174,7 @@ func SynthesizeEdgeTTS(ctx context.Context, client *http.Client, text, voice str
 		req.Header.Set("Cookie", cookie)
 	}
 
-	resp, err := doDirectOrClient(ctx, client, req)
+	resp, err := doDirectOrClient(ctx, client, req, true)
 	if err != nil {
 		return nil, fmt.Errorf("bing speech request failed: %w", err)
 	}
@@ -203,7 +215,7 @@ func getGoogleTTSToken(ctx context.Context, client *http.Client) (string, string
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
 
-	resp, err := doDirectOrClient(ctx, client, req)
+	resp, err := doDirectOrClient(ctx, client, req, true)
 	if err != nil {
 		return "", "", fmt.Errorf("fetch google translate: %w", err)
 	}
@@ -278,7 +290,7 @@ func SynthesizeGoogleTTS(ctx context.Context, client *http.Client, text, voice s
 	req.Header.Set("Referer", "https://translate.google.com/")
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
 
-	resp, err := doDirectOrClient(ctx, client, req)
+	resp, err := doDirectOrClient(ctx, client, req, true)
 	if err != nil {
 		return nil, fmt.Errorf("google TTS request failed: %w", err)
 	}

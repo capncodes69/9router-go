@@ -2,44 +2,100 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"sync"
 )
 
-// settingsWriteMu serialises the settings read-modify-write cycle.
-//
-// The settings row is one JSON blob: a writer reads it, merges its own keys
-// into it and writes it back. Two writers that interleave lose one another's
-// keys, so the whole cycle runs under one lock.
 var settingsWriteMu sync.Mutex
 
-// updateSettings merges into the settings row under the write lock.
-//
-// The merge runs on the row as it is, so a writer that has to change a nested
-// key does not read the row itself. A row that cannot be read is not
-// replaced: the merge would write back only its own keys and drop everything
-// else the operator had set.
+type settingsWrite interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 func (r *Repo) updateSettings(merge func(existing map[string]any) error) error {
 	settingsWriteMu.Lock()
 	defer settingsWriteMu.Unlock()
 
-	existing, err := r.GetSettingsRaw()
+	ctx := context.Background()
+
+	if engineOf(r.db) == EnginePostgres {
+		tx, err := r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("update settings: begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		// SHARE ROW EXCLUSIVE rather than the row-level FOR UPDATE: when the
+		// row is missing, FOR UPDATE locks nothing and two first-writers can
+		// still interleave. The table lock is BEGIN IMMEDIATE's twin — every
+		// other settings writer waits, plain readers pass — and settings is
+		// a one-row table.
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return fmt.Errorf("update settings: lock table: %w", err)
+		}
+		if err := writeSettingsMerged(ctx, tx, merge); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("update settings: commit: %w", err)
+		}
+		return nil
+	}
+
+	conn, err := r.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("update settings: %w", err)
+		return fmt.Errorf("update settings: acquire connection: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("update settings: begin: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := writeSettingsMerged(ctx, conn, merge); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("update settings: commit: %w", err)
+	}
+	committed = true
+	return nil
+}
+
+func writeSettingsMerged(ctx context.Context, w settingsWrite, merge func(existing map[string]any) error) error {
+	var rawData string
+	err := w.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&rawData)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("update settings: read row: %w", err)
+	}
+	var existing map[string]any
+	if err == nil && rawData != "" {
+		if err := json.Unmarshal([]byte(rawData), &existing); err != nil {
+			return fmt.Errorf("update settings: unmarshal settings data: %w", err)
+		}
+	}
+	if existing == nil {
+		existing = make(map[string]any)
 	}
 	if err := merge(existing); err != nil {
 		return err
 	}
 	b, err := json.Marshal(existing)
 	if err != nil {
-		return fmt.Errorf("marshal settings data: %w", err)
+		return fmt.Errorf("update settings: marshal settings data: %w", err)
 	}
 	// The write carries no request context: a settings save that is cancelled
 	// with the caller leaves the operator with a half-applied change, and the
 	// statement itself is atomic.
-	if _, err := r.db.ExecContext(
-		context.Background(),
+	if _, err := w.ExecContext(ctx,
 		`INSERT INTO settings (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
 		string(b),
 	); err != nil {
@@ -48,14 +104,12 @@ func (r *Repo) updateSettings(merge func(existing map[string]any) error) error {
 	return nil
 }
 
-// SetAutoUpdate updates the autoUpdate flag in the settings table.
 func (r *Repo) SetAutoUpdate(enabled bool) error {
 	return r.UpdateSettingsRaw(map[string]any{
 		"autoUpdate": enabled,
 	})
 }
 
-// SetProviderStrategy updates or sets the routing strategy and proxy pool for a provider without clobbering other settings.
 func (r *Repo) SetProviderStrategy(provider string, strat ProviderStrategy) error {
 	return r.updateSettings(func(existing map[string]any) error {
 		currentMap, _ := existing["providerStrategies"].(map[string]any)
@@ -89,7 +143,6 @@ func (r *Repo) SetProviderStrategy(provider string, strat ProviderStrategy) erro
 	})
 }
 
-// SetComboStrategy updates or sets the routing strategy for a combo without clobbering other settings.
 func (r *Repo) SetComboStrategy(comboName string, strat ComboStrategy) error {
 	return r.updateSettings(func(existing map[string]any) error {
 		currentMap, _ := existing["comboStrategies"].(map[string]any)
@@ -139,9 +192,6 @@ func (r *Repo) SetComboStrategy(comboName string, strat ComboStrategy) error {
 	})
 }
 
-// GetProviderOverride returns the stored override for one provider, or nil
-// when it has none. It reads the settings blob directly rather than through
-// GetSettings because the request path needs one key, not the whole struct.
 func (r *Repo) GetProviderOverride(provider string) (*ProviderOverrides, error) {
 	raw, err := r.GetSettingsRaw()
 	if err != nil {
@@ -150,9 +200,6 @@ func (r *Repo) GetProviderOverride(provider string) (*ProviderOverrides, error) 
 	return providerOverrideFromRaw(raw, provider), nil
 }
 
-// GetProviderOverrideForRequest is the per-request twin: same answer, but the
-// settings row is read at most once per request through the request holder, so
-// the forward path's header-override merge does not pay a row read of its own.
 func (r *Repo) GetProviderOverrideForRequest(ctx context.Context, provider string) (*ProviderOverrides, error) {
 	raw, err := r.settingsRawShared(ctx)
 	if err != nil {
@@ -185,9 +232,6 @@ func providerOverrideFromRaw(raw map[string]any, provider string) *ProviderOverr
 	return ov
 }
 
-// GetHeaders reports the header overrides, which is the only field the
-// dashboard's provider modal writes. A nil receiver reads as none so a caller
-// clearing an entry needs no separate branch.
 func (o *ProviderOverrides) GetHeaders() map[string]string {
 	if o == nil {
 		return nil
@@ -195,15 +239,6 @@ func (o *ProviderOverrides) GetHeaders() map[string]string {
 	return o.Headers
 }
 
-// SetProviderOverride stores or clears one provider's header override. A nil
-// override, or an empty header set, clears the headers, which is how an empty
-// PUT does it.
-//
-// The entry carries more than headers — seatBudgetMs and the combo member
-// attempt cap are stored beside them — so this writes the headers key and
-// leaves its neighbours alone. Replacing the whole entry would silently drop a
-// cap the operator set from Settings the moment they saved a header from the
-// provider modal, and the cap would revert to the global value without a word.
 func (r *Repo) SetProviderOverride(provider string, override *ProviderOverrides) error {
 	return r.updateSettings(func(existing map[string]any) error {
 		all, _ := existing["providerOverrides"].(map[string]any)
@@ -233,15 +268,6 @@ func (r *Repo) SetProviderOverride(provider string, override *ProviderOverrides)
 	})
 }
 
-// GetGuardrailsEnabled reports whether the guardrail taps are active at all.
-//
-// It reads the settings blob directly rather than through GetSettings because
-// it is consulted on the request path, twice per request, and needs one flag
-// rather than the whole struct.
-//
-// The default is true: a policy row is an explicit decision by the operator,
-// and silently ignoring it because a setting was never written would be the
-// more dangerous reading.
 func (r *Repo) GetGuardrailsEnabled() bool {
 	raw, err := r.GetSettingsRaw()
 	if err != nil || raw == nil {
@@ -250,10 +276,6 @@ func (r *Repo) GetGuardrailsEnabled() bool {
 	return guardrailsEnabledFromRaw(raw)
 }
 
-// GuardrailsEnabledForRequest is the per-request twin: same answer and same
-// default-on failure, but the settings row is read at most once per request
-// through the request holder — the outbound tap used to pay a row read of its
-// own on top of the inbound one.
 func (r *Repo) GuardrailsEnabledForRequest(ctx context.Context) bool {
 	raw, err := r.settingsRawShared(ctx)
 	if err != nil || raw == nil {
@@ -275,7 +297,6 @@ func guardrailsEnabledFromRaw(raw map[string]any) bool {
 	}
 }
 
-// SetGuardrailsEnabled stores the global guardrail kill-switch.
 func (r *Repo) SetGuardrailsEnabled(enabled bool) error {
 	return r.UpdateSettingsRaw(map[string]any{"guardrailsEnabled": enabled})
 }
@@ -312,15 +333,6 @@ type RateLimitDefaults struct {
 // chosen one. It matches the in-memory limiter's own default.
 const DefaultRateLimitSeconds = 60
 
-// GetRateLimitDefaults reads the global fallback from the settings blob.
-//
-// It is read on the request path, so it goes straight to the raw blob rather
-// than through GetSettings: a failed read must not stop a key's own limits from
-// being enforced, so every field falls back to the zero value rather than
-// erroring.
-// GetRateLimitDefaults reads the operator's global fallback. The rate-limit
-// middleware consults it once per request, so the request path uses
-// RateLimitDefaultsForRequest and rides the request's settings holder instead.
 func (r *Repo) GetRateLimitDefaults() RateLimitDefaults {
 	out := RateLimitDefaults{WindowSeconds: DefaultRateLimitSeconds}
 	raw, err := r.GetSettingsRaw()
@@ -330,9 +342,6 @@ func (r *Repo) GetRateLimitDefaults() RateLimitDefaults {
 	return rateLimitDefaultsFromRaw(raw, out)
 }
 
-// RateLimitDefaultsForRequest is GetRateLimitDefaults on the request's settings
-// holder, so the per-request fallback lookup shares the one row read the rest of
-// the chain already paid for.
 func (r *Repo) RateLimitDefaultsForRequest(ctx context.Context) RateLimitDefaults {
 	out := RateLimitDefaults{WindowSeconds: DefaultRateLimitSeconds}
 	raw, err := r.settingsRawShared(ctx)
@@ -359,7 +368,6 @@ func rateLimitDefaultsFromRaw(raw map[string]any, out RateLimitDefaults) RateLim
 	return out
 }
 
-// SetRateLimitDefaults stores the global fallback.
 func (r *Repo) SetRateLimitDefaults(d RateLimitDefaults) error {
 	return r.UpdateSettingsRaw(map[string]any{
 		"rateLimitEnabled":   d.Enabled,

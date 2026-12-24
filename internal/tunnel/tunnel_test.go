@@ -18,15 +18,6 @@ import (
 	"9router/proxy/internal/log"
 )
 
-// isolateDataDir points the package's data dir at a temp directory for the
-// duration of the test. Without it these tests read and write the developer's
-// real ~/.9router/tunnel, and a state.json written here would make the next
-// dashboard start believe a tunnel exists.
-//
-// Only DATA_DIR is pinned. The paths inside the package resolve from it on
-// every call, so there is nothing else to redirect — and a test that assigned
-// the path variables directly would stop compiling the moment they became
-// functions.
 func isolateDataDir(t *testing.T) {
 	t.Helper()
 	t.Setenv("DATA_DIR", t.TempDir())
@@ -1519,5 +1510,84 @@ func TestEnableRejectsConcurrentStart(t *testing.T) {
 	// 500 again, which is what made a retry storm look like a crash.
 	if _, err := Enable(context.Background(), Options{}); !errors.Is(err, ErrSpawnInProgress) {
 		t.Fatalf("Enable() during an in-flight start = %v, want ErrSpawnInProgress", err)
+	}
+}
+
+// TestDisableDuringEnableHoldsSpawnGuard pins that Disable does not release
+// the spawn guard out from under an in-flight Enable.
+//
+// Disable force-clearing spawnInProgress let a second Enable pass the guard
+// and spawn a second cloudflared against the same origin port, which the
+// first Enable's health-failure path then killed. The cancelToken flip plus
+// Kill already unwind the in-flight Enable within one health-probe interval;
+// until then a second start must keep getting ErrSpawnInProgress — the 409
+// retry hint the sentinel documents.
+func TestDisableDuringEnableHoldsSpawnGuard(t *testing.T) {
+	isolateDataDir(t)
+	t.Cleanup(func() {
+		svc.mu.Lock()
+		svc.spawnInProgress = false
+		svc.cancelToken = &cancelToken{}
+		svc.activePort = 0
+		svc.mu.Unlock()
+	})
+
+	origLook := binLookPathFn
+	origSpawn := spawnFn
+	origKill := killByPortFn
+	binLookPathFn = func(string) (string, error) { return "/nonexistent/cloudflared", nil }
+	killByPortFn = func(int) {}
+	t.Cleanup(func() {
+		binLookPathFn = origLook
+		spawnFn = origSpawn
+		killByPortFn = origKill
+	})
+
+	spawnEntered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int
+	spawnFn = func(string, SpawnOptions) (*SpawnResult, error) {
+		calls++
+		if calls == 1 {
+			close(spawnEntered)
+			<-release
+			return nil, errors.New("tunnel: test release")
+		}
+		return nil, errors.New("tunnel: second spawn must not run while the first holds the guard")
+	}
+
+	done := make(chan error, 1)
+	go func() { _, err := Enable(context.Background(), Options{}); done <- err }()
+	select {
+	case <-spawnEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("spawnFn was never called by the first Enable")
+	}
+
+	if err := Disable(); err != nil {
+		t.Fatalf("Disable() during an in-flight Enable = %v, want nil", err)
+	}
+
+	// The in-flight Enable still holds the guard, so the retry hint holds.
+	if !IsReconnecting() {
+		t.Fatal("IsReconnecting() = false while the first Enable is still in flight: Disable released the spawn guard")
+	}
+	if _, err := Enable(context.Background(), Options{}); !errors.Is(err, ErrSpawnInProgress) {
+		t.Fatalf("second Enable after Disable = %v, want ErrSpawnInProgress", err)
+	}
+
+	// Let the first Enable unwind; the guard must clear with it.
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first Enable did not unwind after release")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for IsReconnecting() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if IsReconnecting() {
+		t.Fatal("IsReconnecting() still true after the blocked Enable unwound")
 	}
 }

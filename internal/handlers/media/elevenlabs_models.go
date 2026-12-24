@@ -14,7 +14,6 @@ import (
 	"9router/proxy/internal/providers"
 )
 
-// elevenLabsModelsURL is a var so tests can point the fetch at a stand-in.
 var elevenLabsModelsURL = "https://api.elevenlabs.io/v1/models"
 
 // elevenLabsModelCacheTTL is the live-catalog cache lifetime (upstream: 24h
@@ -50,7 +49,7 @@ func fetchElevenLabsModels(client *http.Client, ctx context.Context, apiKey stri
 		return nil, err
 	}
 	req.Header.Set("xi-api-key", apiKey)
-	resp, err := doDirectOrClient(ctx, client, req)
+	resp, err := doDirectOrClient(ctx, client, req, true)
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +104,6 @@ func fetchElevenLabsModels(client *http.Client, ctx context.Context, apiKey stri
 	return models, nil
 }
 
-// HandleElevenLabsTTSModels serves the live account model catalog for the TTS
-// example card: GET /api/media-providers/tts/elevenlabs/models
 func (h *MediaHandler) HandleElevenLabsTTSModels(w http.ResponseWriter, r *http.Request) {
 	apiKey := r.URL.Query().Get("apiKey")
 	if apiKey == "" {

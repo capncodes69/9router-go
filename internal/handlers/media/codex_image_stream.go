@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"math"
 	"strconv"
@@ -20,7 +21,7 @@ import (
 // generic entitlement message.
 func parseCodexImageStream(r io.Reader) (imageB64 string, usage *codexImageUsage, streamErr string) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), 32<<20)
 
 	event := ""
 	data := strings.Builder{}
@@ -81,6 +82,16 @@ func parseCodexImageStream(r io.Reader) (imageB64 string, usage *codexImageUsage
 		}
 	}
 	flush()
+	// A scan error must never read as a missing image: a hi-res result rides
+	// one multi-MB data: line, and swallowing the failure bills the turn as
+	// "not entitled" instead.
+	if err := scanner.Err(); err != nil && imageB64 == "" && streamErr == "" {
+		if errors.Is(err, bufio.ErrTooLong) {
+			streamErr = "codex image frame exceeded 32MiB"
+		} else {
+			streamErr = "codex image stream read failed"
+		}
+	}
 	if imageB64 == "" && streamErr == "" {
 		if text := strings.TrimSpace(assistantText); text != "" {
 			if len([]rune(text)) > 300 {
@@ -156,8 +167,6 @@ func codexNestedErrorMessage(obj map[string]any, key string) string {
 	return ""
 }
 
-// codexResponseItem decodes the frame body and returns the item it carries,
-// whether the event nests it or carries it flat.
 func codexResponseItem(payload string) map[string]any {
 	var frame struct {
 		Item     map[string]any `json:"item"`
@@ -181,8 +190,6 @@ func codexResponseItem(payload string) map[string]any {
 	return nested.Item
 }
 
-// codexResponseUsage returns the usage object of a completion frame, whether it
-// sits under response or at the top level.
 func codexResponseUsage(payload string) any {
 	var frame struct {
 		Usage    any            `json:"usage"`
@@ -270,8 +277,6 @@ func codexCompletionImage(payload string) string {
 	return codexLastImageInOutput(nested.Output)
 }
 
-// codexLastImageInOutput walks an output array and returns the result of the
-// last image_generation_call item that carried one.
 func codexLastImageInOutput(raw jsontext.Value) string {
 	if len(raw) == 0 {
 		return ""
@@ -349,9 +354,6 @@ func codexTokenCount(obj map[string]any, keys ...string) (int, bool) {
 	return 0, false
 }
 
-// codexJSONInt accepts the shapes a decoded counter can take: a JSON number, a
-// numeric string, or the verbatim jsontext form a partial re-marshal leaves
-// behind.
 func codexJSONInt(raw any) (int, bool) {
 	switch value := raw.(type) {
 	case float64:

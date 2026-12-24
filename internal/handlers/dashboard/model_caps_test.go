@@ -10,8 +10,6 @@ import (
 	"9router/proxy/internal/db"
 )
 
-// fetchCaps calls GET /api/models/caps?provider=<provider> and returns the
-// decoded caps map keyed by model id.
 func fetchCaps(t *testing.T, provider string) (int, map[string]modelCaps) {
 	t.Helper()
 	return fetchCapsWithRepo(t, setupTestRepoForCaps(t), provider)
@@ -73,8 +71,8 @@ func TestHandleGetModelCaps_CommandCode(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", code)
 	}
-	if len(caps) != 24 {
-		t.Fatalf("expected 24 commandcode models, got %d", len(caps))
+	if len(caps) != 26 {
+		t.Fatalf("expected 26 commandcode models, got %d", len(caps))
 	}
 
 	tests := []struct {

@@ -13,11 +13,9 @@ import (
 
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/proxy"
+	"9router/proxy/internal/translator"
 )
 
-// ——— NDJSON event stream ———
-
-// grokEventResponse is one `result.response` object on the NDJSON stream.
 type grokEventResponse struct {
 	Token         any `json:"token"`
 	ModelResponse *struct {
@@ -181,8 +179,6 @@ func ForwardGrokWeb(w http.ResponseWriter, req *Request) error {
 	return grokCollectToClient(w, req, response.Body, modelName, route.isThinking, responseID, registry)
 }
 
-// grokStatusFailure maps a refused turn onto the failure the router acts on,
-// with the message the operator can do something about.
 func grokStatusFailure(status int, body string) error {
 	switch {
 	case grokIsCloudflareChallenge(body):
@@ -200,11 +196,6 @@ func grokStatusFailure(status int, body string) error {
 	return proxy.UpstreamFailure(status, fmt.Sprintf("grok-web returned HTTP %d %s", status, first))
 }
 
-// grokStreamToClient relays the NDJSON reply as OpenAI chunks.
-//
-// With client tools declared, content is held back while a <tool_call> block
-// may be opening across chunk boundaries, and the buffered tail is resolved
-// into tool_calls at the end — markup first, native cards as the fallback.
 func grokStreamToClient(w http.ResponseWriter, req *Request, upstream io.Reader, model string, isThinking bool, responseID string, registry grokToolRegistry) error {
 	hw := proxy.NewHeartbeatWriter(req.Ctx, w, 0)
 	defer func() { _ = hw.Close() }()
@@ -221,7 +212,7 @@ func grokStreamToClient(w http.ResponseWriter, req *Request, upstream io.Reader,
 		if emitErr != nil {
 			return emitErr
 		}
-		markTTFT(req, startTime)
+		markTTFT(req.TTFT, startTime)
 		chunk := map[string]any{
 			"id":      responseID,
 			"object":  "chat.completion.chunk",
@@ -335,7 +326,6 @@ func grokStreamToClient(w http.ResponseWriter, req *Request, upstream io.Reader,
 	return err
 }
 
-// grokCollectToClient drains the NDJSON reply into one chat.completion.
 func grokCollectToClient(w http.ResponseWriter, req *Request, upstream io.Reader, model string, isThinking bool, responseID string, registry grokToolRegistry) error {
 	fullContent := ""
 	var nativeCalls []grokOpenAIToolCall
@@ -383,7 +373,14 @@ func grokCollectToClient(w http.ResponseWriter, req *Request, upstream io.Reader
 		finishReason = "tool_calls"
 	}
 
-	promptTokens := (len(fullContent) + 3) / 4
+	promptTokens := translator.PromptEstimateFromContext(req.Ctx)
+	if promptTokens <= 0 {
+		// The chat lane seeds no context estimate: the request body is the
+		// prompt the client paid for, so estimate from it instead of from
+		// the answer (issue #2819).
+		promptTokens = (len(req.Body) + 3) / 4
+	}
+	completionTokens := (len(fullContent) + 3) / 4
 	body := map[string]any{
 		"id":      responseID,
 		"object":  "chat.completion",
@@ -392,8 +389,8 @@ func grokCollectToClient(w http.ResponseWriter, req *Request, upstream io.Reader
 		"choices": []map[string]any{{"index": 0, "message": message, "finish_reason": finishReason}},
 		"usage": map[string]any{
 			"prompt_tokens":     promptTokens,
-			"completion_tokens": promptTokens,
-			"total_tokens":      promptTokens * 2,
+			"completion_tokens": completionTokens,
+			"total_tokens":      promptTokens + completionTokens,
 		},
 	}
 	encoded, err := json.Marshal(body)

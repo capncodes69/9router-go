@@ -2,14 +2,11 @@ package executor
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	json "encoding/json/v2"
 )
 
-// grokBuildClientToolManifest renders the CLIENT_TOOLS block injected into the
-// prompt so Grok can call caller-runtime tools through markup.
 func grokBuildClientToolManifest(registry grokToolRegistry, toolChoice any) string {
 	if !registry.enabled {
 		return ""
@@ -40,9 +37,6 @@ func grokBuildClientToolManifest(registry grokToolRegistry, toolChoice any) stri
 	return strings.Join(lines, "\n")
 }
 
-// grokBuildMessage parses OpenAI messages into Grok's single-message format,
-// tool-aware: tool results after the last user turn are folded in as caller
-// runtime results, earlier ones dropped, and the manifest closes the prompt.
 func grokBuildMessage(messages []any, registry grokToolRegistry, toolChoice any) string {
 	manifest := grokBuildClientToolManifest(registry, toolChoice)
 	lastUserSourceIdx := -1
@@ -144,8 +138,6 @@ func grokArgString(args map[string]any, names ...string) any {
 	return nil
 }
 
-// grokDefaultRequiredValue fills a required key the model left out from the
-// values it did send, by the key's conventional meaning.
 func grokDefaultRequiredValue(key string, args map[string]any, intent string) string {
 	lower := strings.ToLower(key)
 	command := grokFirstString(grokArgString(args, "command", "cmd", "shell", "input"))
@@ -179,9 +171,6 @@ func grokDefaultRequiredValue(key string, args map[string]any, intent string) st
 	return ""
 }
 
-// grokAdaptArguments renames Grok's native-card arguments onto the declared
-// tool's schema and drops keys the schema does not know, so the client's
-// validator accepts the call.
 func grokAdaptArguments(toolName string, args map[string]any, registry grokToolRegistry, intent string) map[string]any {
 	tool, ok := registry.toolsByName[toolName]
 	if !ok {
@@ -235,7 +224,6 @@ func grokAdaptArguments(toolName string, args map[string]any, registry grokToolR
 	return filtered
 }
 
-// grokToolScore scores one declared tool against a native-card intent.
 func grokToolScore(tool grokClientTool, intent, lastUserText string) int {
 	name := strings.ToLower(tool.name)
 	description := strings.ToLower(tool.description)
@@ -262,10 +250,10 @@ func grokToolScore(tool grokClientTool, intent, lastUserText string) int {
 		if propNames["command"] || propNames["cmd"] {
 			score += 60
 		}
-		if regexp.MustCompile(`bash|shell|terminal|command|execute|run`).MatchString(text) {
+		if grokBashIntentText.MatchString(text) {
 			score += 25
 		}
-		if regexp.MustCompile(`read|search|grep|web|http|browser|context|note|memory`).MatchString(name) {
+		if grokBashIntentName.MatchString(name) {
 			score -= 50
 		}
 	case "readFile":
@@ -279,10 +267,10 @@ func grokToolScore(tool grokClientTool, intent, lastUserText string) int {
 		if propNames["filepath"] || propNames["file_path"] || propNames["path"] {
 			score += 50
 		}
-		if regexp.MustCompile(`read.*file|file.*read|filesystem`).MatchString(text) {
+		if grokFileReadIntentText.MatchString(text) {
 			score += 25
 		}
-		if regexp.MustCompile(`write|edit|delete|remove|bash|shell|command`).MatchString(text) {
+		if grokFileReadAntiText.MatchString(text) {
 			score -= 50
 		}
 	case "webSearch", "browsePage":
@@ -293,16 +281,16 @@ func grokToolScore(tool grokClientTool, intent, lastUserText string) int {
 			if !grokIsUrlFetchTool(tool) {
 				score -= 60
 			}
-			if regexp.MustCompile(`webfetch|web_fetch|fetch|browse|browse_page|read_url|url_fetch|page`).MatchString(name) {
+			if grokUrlFetchIntentName.MatchString(name) {
 				score += 140
 			}
 			if propNames["url"] || propNames["uri"] {
 				score += 90
 			}
-			if regexp.MustCompile(`fetch|browse|url|web page|page content|extract.*url|read.*url`).MatchString(text) {
+			if grokUrlFetchIntentText.MatchString(text) {
 				score += 55
 			}
-			if regexp.MustCompile(`websearch|web_search|search`).MatchString(name) && !propNames["url"] && !propNames["uri"] {
+			if grokSearchIntentName.MatchString(name) && !propNames["url"] && !propNames["uri"] {
 				score -= 80
 			}
 		}
@@ -316,10 +304,10 @@ func grokToolScore(tool grokClientTool, intent, lastUserText string) int {
 		if propNames["query"] || propNames["search"] {
 			score += 50
 		}
-		if regexp.MustCompile(`web.*search|search.*web|internet|browse`).MatchString(text) {
+		if grokWebSearchIntentText.MatchString(text) {
 			score += 25
 		}
-		if regexp.MustCompile(`file|bash|shell|command|write|edit`).MatchString(text) {
+		if grokWebSearchAntiText.MatchString(text) {
 			score -= 50
 		}
 	}

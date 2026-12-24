@@ -16,11 +16,6 @@ func ssePayloadIsDone(line []byte) bool {
 	return bytes.Equal(payload, []byte("[DONE]"))
 }
 
-// sseHasTerminalToken reports whether bytes carry a non-null, non-empty
-// terminal token: a real finish_reason, a Claude stop_reason, or message_stop.
-// Explicit null and the empty string do not count: CodeBuddy streams pad every
-// per-choice frame with `"finish_reason": ""`, and treating that as terminal
-// disarmed the injector, leaving a strict client an out-of-schema "".
 func sseHasTerminalToken(p []byte) bool {
 	if bytes.Contains(p, []byte(`"message_stop"`)) {
 		return true
@@ -31,8 +26,13 @@ func sseHasTerminalToken(p []byte) bool {
 	return sseHasTerminalValue(p, `"stop_reason"`) || sseHasTerminalValue(p, `"finish_reason"`)
 }
 
-// sseHasTerminalValue reports whether key appears with a value that is
-// neither null nor the empty string.
+// SSEPayloadHasTerminalToken is sseHasTerminalToken for callers outside this
+// package: the chat passthrough relay tracks the same per-payload terminal
+// state sseCopier does (issue #2914).
+func SSEPayloadHasTerminalToken(p []byte) bool {
+	return sseHasTerminalToken(p)
+}
+
 func sseHasTerminalValue(p []byte, key string) bool {
 	needle := []byte(key + ":")
 	for len(p) > 0 {
@@ -54,16 +54,12 @@ func sseHasTerminalValue(p []byte, key string) bool {
 	return false
 }
 
-// sseHasResponsesTerminal reports a Responses API turn-end event (#1073).
 func sseHasResponsesTerminal(p []byte) bool {
 	return bytes.Contains(p, []byte(`"type":"response.completed"`)) ||
 		bytes.Contains(p, []byte(`"type":"response.done"`)) ||
 		bytes.Contains(p, []byte(`"type":"response.incomplete"`))
 }
 
-// sseCarriesToolCall reports a delta with a tool_calls array that is not empty.
-// The needle spans the key and its bracket so escaped content quoting the field
-// back cannot match; an empty array keeps the turn a plain "stop".
 func sseCarriesToolCall(p []byte) bool {
 	needle := []byte(`"tool_calls":[`)
 	for len(p) > 0 {
@@ -115,7 +111,6 @@ func NormalizeEmptyFinishReason(p []byte) []byte {
 	return p
 }
 
-// skippedSpace returns how many ' ' and '	' bytes prefix p.
 func skippedSpace(p []byte) int {
 	n := 0
 	for n < len(p) && (p[n] == ' ' || p[n] == '	') {

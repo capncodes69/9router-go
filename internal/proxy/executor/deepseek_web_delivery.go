@@ -32,7 +32,7 @@ func deepSeekStreamToClient(w http.ResponseWriter, req *Request, upstream io.Rea
 		if emitErr != nil {
 			return emitErr
 		}
-		markTTFT(req, startTime)
+		markTTFT(req.TTFT, startTime)
 		chunk := map[string]any{
 			"id":      responseID,
 			"object":  "chat.completion.chunk",
@@ -92,16 +92,22 @@ func deepSeekStreamToClient(w http.ResponseWriter, req *Request, upstream io.Rea
 			}
 			_ = emit(delta, nil)
 		}
-		contentTail := accumulator.contentText()[contentSent:]
-		clean, consumed := scrubber.scrub(contentTail)
-		contentSent += consumed
-		if clean != "" {
-			delta := map[string]any{"content": clean}
-			if !roleAnnounced {
-				roleAnnounced = true
-				delta["role"] = "assistant"
+		// Only slice the monotonically append-only prose buffer here; trailing
+		// search citations can grow, renumber, or shrink across frames and are
+		// emitted once after scanning completes.
+		rawContent := accumulator.content.String()
+		if contentSent < len(rawContent) {
+			contentTail := rawContent[contentSent:]
+			clean, consumed := scrubber.scrub(contentTail)
+			contentSent += consumed
+			if clean != "" {
+				delta := map[string]any{"content": clean}
+				if !roleAnnounced {
+					roleAnnounced = true
+					delta["role"] = "assistant"
+				}
+				_ = emit(delta, nil)
 			}
-			_ = emit(delta, nil)
 		}
 	})
 	if scanErr != nil {
@@ -121,6 +127,28 @@ func deepSeekStreamToClient(w http.ResponseWriter, req *Request, upstream io.Rea
 	if !accumulator.sawFinished {
 		return deepSeekReportStreamAbort(hw, flusher,
 			fmt.Errorf("deepseek-web stream ended before completion — the upstream session was cut off"))
+	}
+
+	if scrubber.depth == 0 && contentSent < accumulator.content.Len() {
+		if tail := accumulator.content.String()[contentSent:]; tail != "" {
+			delta := map[string]any{"content": tail}
+			if !roleAnnounced {
+				roleAnnounced = true
+				delta["role"] = "assistant"
+			}
+			_ = emit(delta, nil)
+		}
+	}
+	if cites := accumulator.citations(); cites != "" {
+		delta := map[string]any{"content": cites}
+		if !roleAnnounced {
+			roleAnnounced = true
+			delta["role"] = "assistant"
+		}
+		_ = emit(delta, nil)
+	}
+	if emitErr != nil {
+		return emitErr
 	}
 
 	if err := emit(map[string]any{}, "stop"); err != nil {
@@ -154,8 +182,6 @@ func deepSeekReportStreamAbort(hw *proxy.HeartbeatWriter, flusher http.Flusher, 
 	return cause
 }
 
-// deepSeekCollectToClient drives the same stream to completion and returns one
-// chat.completion document.
 func deepSeekCollectToClient(w http.ResponseWriter, req *Request, upstream io.Reader, model string, accumulator *deepSeekStreamAccumulator) error {
 	if err := deepSeekDrain(upstream, accumulator); err != nil {
 		return deepSeekFailure(http.StatusBadGateway, "deepseek-web: "+err.Error())
@@ -207,15 +233,6 @@ func deepSeekDrain(upstream io.Reader, accumulator *deepSeekStreamAccumulator) e
 	})
 }
 
-// deepSeekEnforcementFromResponse reads a refusal out of a completion answer
-// that is a JSON document rather than an event stream.
-//
-// The mute enforcement arrives this way — a plain HTTP 200 carrying
-// `{"data":{"biz_code":5,…}}` — and so does the site's general application
-// error. Neither can be found by scanning an event stream that was never sent,
-// and both have to become a status the router acts on. The body is put back for
-// the caller, so a response that turns out to be ordinary content is still
-// readable.
 func deepSeekEnforcementFromResponse(response *http.Response) *deepSeekEnforcement {
 	if response == nil {
 		return nil
@@ -233,7 +250,6 @@ func deepSeekEnforcementFromResponse(response *http.Response) *deepSeekEnforceme
 	return deepSeekEnforcementFromBody(body)
 }
 
-// deepSeekResponseID mints a completion id in the shape OpenAI clients expect.
 func deepSeekResponseID() string {
 	return "chatcmpl-deepseek-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
@@ -244,9 +260,6 @@ func deepSeekFailure(status int, message string) error {
 	return proxy.UpstreamFailure(status, message)
 }
 
-// deepSeekAuthFailure maps a failure onto the HTTP status it should surface as,
-// and drops the cached access token when it is an auth failure so the next
-// attempt re-exchanges the credential instead of replaying a refused one.
 func deepSeekAuthFailure(err error, userToken string) error {
 	var apiErr *deepSeekAPIError
 	if errors.As(err, &apiErr) {

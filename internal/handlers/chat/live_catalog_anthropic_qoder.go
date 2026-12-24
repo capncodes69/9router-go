@@ -17,8 +17,6 @@ import (
 	"9router/proxy/internal/proxy/executor"
 )
 
-// ---- OpenAI/Anthropic-compatible nodes ----
-
 // fetchCompatibleNodeModels ports upstream fetchCompatibleModelIds: a custom
 // node without configured models is asked directly (`GET <baseUrl>/models`),
 // which is how a node can publish models its custom-model rows do not cover.
@@ -83,6 +81,7 @@ func (h *ChatHandler) fetchCompatibleNodeModels(ctx context.Context, conn *model
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		return nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -114,9 +113,6 @@ func CompatibleNodeModelsURL(baseURL string) string {
 	return strings.TrimRight(completed, "/") + "/models"
 }
 
-// ---- Anthropic ----
-
-// anthropicCatalogURL is the live catalog endpoint for the Anthropic provider.
 var anthropicCatalogURL = "https://api.anthropic.com/v1/models?limit=1000"
 
 // fetchClaudeLiveCatalog is the OAuth lane of the Anthropic models listing
@@ -149,6 +145,7 @@ func (h *ChatHandler) fetchClaudeLiveCatalog(ctx context.Context, conn *models.P
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		log.Warn("models", "claude catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}
@@ -187,6 +184,7 @@ func (h *ChatHandler) fetchAnthropicLiveCatalog(ctx context.Context, conn *model
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		log.Warn("models", "anthropic catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}
@@ -197,8 +195,6 @@ func (h *ChatHandler) fetchAnthropicLiveCatalog(ctx context.Context, conn *model
 	return parseAnthropicLiveModels(body)
 }
 
-// parseAnthropicLiveModels reads the Anthropic /v1/models response, whose model
-// entries live under `data` and expose `id`/`name`.
 func parseAnthropicLiveModels(body []byte) []LiveModel {
 	var payload struct {
 		Data []map[string]any `json:"data"`
@@ -263,6 +259,7 @@ func (h *ChatHandler) fetchQoderLiveCatalog(ctx context.Context, conn *models.Pr
 	}
 	status, body, err := do(ctx, http.MethodGet, modelListURL, headers, nil)
 	if err != nil || status < 200 || status >= 300 {
+		noteAuthFailure(conn.ID, status)
 		return nil
 	}
 	var parsed struct {

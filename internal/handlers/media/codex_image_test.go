@@ -42,8 +42,6 @@ func newCodexImageUpstream(t *testing.T, events string, status int) *codexImageU
 	return up
 }
 
-// codexImageStream builds the event stream the Responses endpoint emits for a
-// generated image, with the usage object supplied by the caller.
 func codexImageStream(imageB64, usage string) string {
 	return "event: response.created\n" +
 		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n" +
@@ -68,10 +66,6 @@ func overrideCodexProvider(t *testing.T, cfg providers.ProviderConfig) {
 	})
 }
 
-// codexUsageHistorySchema is the subset of usageHistory the image lane writes
-// to. The shared media test database creates the connection tables by hand and
-// never bootstraps the usage schema, so the row this lane is judged on would
-// otherwise have nowhere to land.
 const codexUsageHistorySchema = `CREATE TABLE usageHistory (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	timestamp TEXT NOT NULL,
@@ -1143,5 +1137,48 @@ func TestCodexNativeEditURL(t *testing.T) {
 				t.Errorf("codexNativeEditURL(%q) = %q, want %q", tt.base, got, tt.want)
 			}
 		})
+	}
+}
+
+// A hi-res base64 result (a 1536x1024 PNG is 4-6MB base64) rides one data:
+// line, so the scan cap must hold it, and a stream that dies mid-read must
+// surface an explicit error instead of falling through to the caller's
+// generic entitlement message.
+func TestParseCodexImageStream_OversizeFrameSurvives(t *testing.T) {
+	big := strings.Repeat("QUJD", 1_600_000) // 6.4MB of base64 payload
+	stream := "event: response.output_item.done\n" +
+		`data: {"item":{"type":"image_generation_call","result":"` + big + `"}}` + "\n\n"
+	image, _, streamErr := parseCodexImageStream(strings.NewReader(stream))
+	if image != big {
+		t.Fatalf("image len = %d, want the full %d-byte result (streamErr=%q)", len(image), len(big), streamErr)
+	}
+	if streamErr != "" {
+		t.Errorf("streamErr = %q, want none", streamErr)
+	}
+}
+
+type codexFailReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *codexFailReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, fmt.Errorf("connection reset")
+	}
+	n := copy(p, r.data[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestParseCodexImageStream_ReadFailureSurfaces(t *testing.T) {
+	stream := "event: response.output_item.done\n" +
+		`data: {"item":{"type":"image_generation_call","result":"aW1n"`
+	image, _, streamErr := parseCodexImageStream(&codexFailReader{data: []byte(stream)})
+	if image != "" {
+		t.Errorf("image = %q, want none", image)
+	}
+	if streamErr != "codex image stream read failed" {
+		t.Errorf("streamErr = %q, want codex image stream read failed", streamErr)
 	}
 }
